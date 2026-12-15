@@ -9,7 +9,15 @@ import streamlit as st
 import yaml
 
 from src.inspection import detect_defects
+from src.geometry import boxes_to_original, warp_to_original
 from src.nn_detector import ResNetPatchFeatureExtractor, detect_nn_defects, load_memory_bank
+from src.pipeline import (
+    get_nn_reference_from_config,
+    get_statistical_reference,
+    nn_bank_cache_is_valid,
+    prepare_nn_input,
+    uses_geometric_alignment,
+)
 from src.preprocessing import preprocess_image
 
 st.set_page_config(
@@ -48,6 +56,25 @@ OBJECTS = {
     "Şişe (bottle)": "bottle",
     "Metal Somun (metal_nut)": "metal_nut",
     "Fındık (hazelnut)": "hazelnut",
+    "Kablo (cable)": "cable",
+    "Transistör (transistor)": "transistor",
+    "Vida (screw)": "screw",
+}
+
+# Geçersiz görüntü (INVALID / OOD) koruması için varsayılan sınırlar. Bir kategori kendi
+# config dosyasındaki `ood:` bölümüyle bunları ezebilir; bölüm yoksa bu değerler kullanılır.
+DEFAULT_OOD_NN = {
+    "max_area_ratio": 0.45,
+    "max_mean_score": 0.52,
+    "max_p90_score": 0.78,
+    "max_peak_score": 0.98,
+    "min_fg_ratio": 0.10,
+    "max_fg_ratio": 0.80,
+}
+DEFAULT_OOD_CV = {
+    "max_area_ratio": 0.35,
+    "max_mean_diff": 28.0,
+    "max_aspect_diff": 0.25,
 }
 
 METHODS = {
@@ -66,6 +93,58 @@ def get_feature_extractor() -> ResNetPatchFeatureExtractor:
 def load_yaml_config(config_path: str) -> dict:
     with open(config_path, "r", encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def get_ood_limits(cfg: dict, defaults: dict) -> dict:
+    """Varsayılan OOD sınırlarını config'teki `ood:` bölümüyle birleştirir."""
+    return {**defaults, **(cfg.get("ood") or {})}
+
+
+def ensure_reference_cache(cfg: dict) -> Path:
+    """Referans önbelleğini döndürür; yoksa (veya v2.1 ayarlarıyla uyumsuzsa) train/good görüntülerinden oluşturur."""
+    paths = cfg["paths"]
+    cache_path = Path(paths["reference_cache"])
+    prep_cfg = cfg["preprocessing"]
+    model_cfg = cfg.get("model", {})
+    is_nn = model_cfg.get("type") == "nn_resnet"
+
+    if is_nn:
+        # v2 config'lerinde mevcut dosya kullanılır; v2.1'de yalnızca imzası eşleşen önbellek kabul edilir
+        if nn_bank_cache_is_valid(cache_path, prep_cfg, model_cfg):
+            return cache_path
+    elif cache_path.exists():
+        return cache_path
+
+    stale = cache_path.exists()
+    ref_dir = Path(paths["reference_dir"])
+    if not ref_dir.exists():
+        reason = (
+            "farklı ön işleme ayarlarıyla oluşturulmuş (uyumsuz)" if stale else "bulunamadı"
+        )
+        raise FileNotFoundError(
+            f"Referans önbellek dosyası {reason}: {cache_path}. "
+            f"Oluşturmak için sağlam eğitim görüntüleri gerekli: {ref_dir}"
+        )
+
+    message = (
+        f"Önbellek mevcut ayarlarla uyumsuz; `{ref_dir}` klasöründen yeniden oluşturuluyor..."
+        if stale
+        else f"İlk kullanım: `{ref_dir}` klasöründen referans model oluşturuluyor..."
+    )
+    with st.spinner(message):
+        if is_nn:
+            get_nn_reference_from_config(cfg, get_feature_extractor(), use_cache=False)
+        else:
+            get_statistical_reference(
+                str(ref_dir),
+                str(cache_path),
+                prep_cfg.get("blur_kernel_size", 9),
+                prep_cfg.get("bg_threshold", 210),
+                color_space=prep_cfg.get("color_space", "lab"),
+                bg_mode=prep_cfg.get("bg_mode", "auto"),
+                use_clahe=prep_cfg.get("use_clahe", False),
+            )
+    return cache_path
 
 
 def compute_centering_shift(bgr_img: np.ndarray, blur_ksize: int = 9) -> tuple[int, int]:
@@ -190,6 +269,91 @@ def compute_mask_metrics(pred_mask: np.ndarray, gt_mask: np.ndarray) -> tuple[fl
     return float(iou), float(dice)
 
 
+def compute_nn_ood(
+    heatmap: np.ndarray, proc_img: np.ndarray, max_score: float, base_thresh: float, cfg: dict
+) -> tuple[bool, float]:
+    """Hibrit iz için geçersiz görüntü (OOD) kararı; işlenmiş görüntü uzayında hesaplanır."""
+    mean_score = float(np.mean(heatmap))
+    p90_score = float(np.percentile(heatmap, 90))
+    ood_area_ratio = float(np.mean(heatmap > (base_thresh * 0.85)))
+
+    gray_proc = cv2.cvtColor(proc_img, cv2.COLOR_RGB2GRAY)
+    _, fg_mask = cv2.threshold(gray_proc, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    corners = [fg_mask[0, 0], fg_mask[0, -1], fg_mask[-1, 0], fg_mask[-1, -1]]
+    if np.mean(corners) > 127:
+        fg_mask = cv2.bitwise_not(fg_mask)
+    fg_ratio = float(np.mean(fg_mask > 0))
+
+    ood = get_ood_limits(cfg, DEFAULT_OOD_NN)
+    is_ood = (
+        ood_area_ratio > ood["max_area_ratio"]
+        or mean_score > ood["max_mean_score"]
+        or p90_score > ood["max_p90_score"]
+        or max_score > ood["max_peak_score"]
+        or fg_ratio < ood["min_fg_ratio"]
+        or fg_ratio > ood["max_fg_ratio"]
+    )
+    return is_ood, ood_area_ratio
+
+
+def run_aligned_nn_inspection(
+    bgr_img: np.ndarray,
+    cfg: dict,
+    cache_path: Path,
+    threshold_override: float,
+    heatmap_alpha: float,
+    start_time: float,
+) -> dict:
+    """v2.1 hibrit yol: dönme hizalaması + şerit kırpma.
+
+    Isı haritası, ikili maske ve kutular ön işlemenin affine matrisi ters çevrilerek
+    orijinal görüntü koordinatlarına taşınır.
+    """
+    orig_h, orig_w = bgr_img.shape[:2]
+    orig_size = (orig_w, orig_h)
+    prep_cfg = cfg["preprocessing"]
+    insp_cfg = cfg["inspection"]
+    min_area = insp_cfg.get("min_defect_area_px", 120)
+
+    proc_img, transform = prepare_nn_input(bgr_img, prep_cfg)
+    res = detect_nn_defects(
+        proc_img,
+        memory_bank=load_memory_bank(str(cache_path)),
+        extractor=get_feature_extractor(),
+        anomaly_threshold=threshold_override,
+        min_defect_area_px=min_area,
+        morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
+    )
+    max_score = float(res["max_score"])
+    base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))
+    is_ood, ood_area_ratio = compute_nn_ood(res["heatmap"], proc_img, max_score, base_thresh, cfg)
+
+    if is_ood:
+        status = "INVALID"
+        boxes = []
+        pred_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
+    else:
+        boxes = boxes_to_original(res["binary_mask"], transform, orig_size, min_area)
+        status = "FAIL" if len(boxes) > 0 else "PASS"
+        pred_mask = warp_to_original(res["binary_mask"], transform, orig_size, cv2.INTER_NEAREST)
+
+    heatmap_orig = warp_to_original(res["heatmap"], transform, orig_size, cv2.INTER_LINEAR)
+    heatmap_vis = overlay_heatmap(bgr_img, heatmap_orig, alpha=heatmap_alpha)
+    result_vis = draw_inspection_boxes(bgr_img, boxes, status)
+    latency_ms = (time.perf_counter() - start_time) * 1000.0
+
+    return {
+        "status": status,
+        "boxes": boxes,
+        "pred_mask": pred_mask,
+        "max_score": max_score,
+        "defect_ratio": ood_area_ratio,
+        "heatmap_vis": heatmap_vis,
+        "result_vis": result_vis,
+        "latency_ms": latency_ms,
+    }
+
+
 def run_single_image_inspection(
     bgr_img: np.ndarray,
     cfg: dict,
@@ -202,12 +366,11 @@ def run_single_image_inspection(
     model_type = cfg.get("model", {}).get("type", "statistical_cv")
     prep_cfg = cfg["preprocessing"]
     insp_cfg = cfg["inspection"]
-    cache_path = Path(cfg["paths"]["reference_cache"])
+    cache_path = ensure_reference_cache(cfg)
 
-    if not cache_path.exists():
-        raise FileNotFoundError(
-            f"Referans önbellek dosyası bulunamadı: {cache_path}. "
-            "Önce 'python -m src.evaluate --all' komutunu çalıştırın."
+    if model_type == "nn_resnet" and uses_geometric_alignment(prep_cfg):
+        return run_aligned_nn_inspection(
+            bgr_img, cfg, cache_path, threshold_override, heatmap_alpha, start_time
         )
 
     blur_k = prep_cfg.get("blur_kernel_size", 9)
@@ -249,26 +412,8 @@ def run_single_image_inspection(
 
         base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))
         heatmap = res["heatmap"]
-        mean_score = float(np.mean(heatmap))
-        p90_score = float(np.percentile(heatmap, 90))
         max_score = float(res["max_score"])
-        ood_area_ratio = float(np.mean(heatmap > (base_thresh * 0.85)))
-
-        gray_proc = cv2.cvtColor(proc_img, cv2.COLOR_RGB2GRAY)
-        _, fg_mask = cv2.threshold(gray_proc, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        corners = [fg_mask[0, 0], fg_mask[0, -1], fg_mask[-1, 0], fg_mask[-1, -1]]
-        if np.mean(corners) > 127:
-            fg_mask = cv2.bitwise_not(fg_mask)
-        fg_ratio = float(np.mean(fg_mask > 0))
-
-        is_ood = (
-            ood_area_ratio > 0.45
-            or mean_score > 0.52
-            or p90_score > 0.78
-            or max_score > 0.98
-            or fg_ratio < 0.10
-            or fg_ratio > 0.80
-        )
+        is_ood, ood_area_ratio = compute_nn_ood(heatmap, proc_img, max_score, base_thresh, cfg)
 
         if is_ood:
             status = "INVALID"
@@ -316,7 +461,12 @@ def run_single_image_inspection(
     ood_area_ratio = float(np.mean(diff_map > 35.0))
     aspect_diff = abs((orig_w / orig_h) - (ref_w / ref_h))
 
-    if ood_area_ratio > 0.35 or mean_diff > 28.0 or aspect_diff > 0.25:
+    ood = get_ood_limits(cfg, DEFAULT_OOD_CV)
+    if (
+        ood_area_ratio > ood["max_area_ratio"]
+        or mean_diff > ood["max_mean_diff"]
+        or aspect_diff > ood["max_aspect_diff"]
+    ):
         status = "INVALID"
         aligned_boxes = []
     else:
@@ -483,7 +633,7 @@ st.caption(
 )
 
 tab_inspect, tab_benchmark = st.tabs(
-    ["🧪 Canlı Denetim & Görsel Teşhis", "📊 6 Yönlü Benchmark Raporu"]
+    ["🧪 Canlı Denetim & Görsel Teşhis", "📊 Benchmark Raporu (Kategori × Yöntem)"]
 )
 
 with tab_inspect:
@@ -507,7 +657,7 @@ with tab_inspect:
         cv_thresh = st.sidebar.slider(
             "Klasik CV Eşiği (std_multiplier)",
             min_value=1.5,
-            max_value=6.0,
+            max_value=15.0,
             value=float(cfg_cv["inspection"].get("std_multiplier", 3.1)),
             step=0.1,
         )
@@ -526,7 +676,7 @@ with tab_inspect:
             threshold_val = st.sidebar.slider(
                 "Standart Sapma Çarpanı (std_multiplier)",
                 min_value=1.5,
-                max_value=6.0,
+                max_value=15.0,
                 value=float(cfg_cv["inspection"].get("std_multiplier", 3.1)),
                 step=0.1,
             )

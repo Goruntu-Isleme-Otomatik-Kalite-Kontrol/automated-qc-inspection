@@ -166,6 +166,12 @@ DEFAULT_BENCHMARK_CONFIGS = [
     "configs/metal_nut_nn.yaml",
     "configs/hazelnut_cv.yaml",
     "configs/hazelnut_nn.yaml",
+    "configs/cable_cv.yaml",
+    "configs/cable_nn.yaml",
+    "configs/transistor_cv.yaml",
+    "configs/transistor_nn.yaml",
+    "configs/screw_cv.yaml",
+    "configs/screw_nn.yaml",
 ]
 
 
@@ -209,7 +215,7 @@ def run_benchmark_suite(
             writer.writeheader()
             writer.writerows(summary_rows)
 
-        print("\n================ 6-WAY BENCHMARK SUMMARY ================")
+        print(f"\n================ {len(summary_rows)}-WAY BENCHMARK SUMMARY ================")
         header = (
             f"{'Config':<16} | {'Acc%':>6} | {'F1%':>6} | {'IoU%':>6} | "
             f"{'Dice%':>6} | {'ms/img':>7} | {'FPS':>6} | {'Cache(MB)':>9}"
@@ -235,7 +241,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--all",
         action="store_true",
-        help="Run all 6 benchmark configs and save results/benchmark_summary.csv",
+        help="Run all benchmark configs and save results/benchmark_summary.csv",
     )
     args = parser.parse_args()
 

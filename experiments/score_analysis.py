@@ -1,4 +1,4 @@
-"""Image-level score analysis for all six benchmark configurations.
+"""Image-level score analysis for all benchmark configurations.
 
 1. AUROC: threshold-independent measure of how well a configuration separates defective
    from defect-free images (the standard image-level metric on MVTec AD).
@@ -15,7 +15,7 @@ import numpy as np
 import yaml
 from src.pipeline import run_pipeline
 
-CATEGORIES = ["bottle", "metal_nut", "hazelnut"]
+CATEGORIES = ["bottle", "metal_nut", "hazelnut", "cable", "transistor", "screw"]
 TRACKS = ["cv", "nn"]
 BENCHMARK_CSV = Path("results/benchmark_summary.csv")
 AUROC_CSV = Path("results/auroc_summary.csv")
@@ -74,7 +74,7 @@ def f1_at_threshold(scores: np.ndarray, labels: np.ndarray, threshold: float) ->
 
 
 def plot_threshold_sweep(sweep_data: dict) -> None:
-    fig, axes = plt.subplots(1, len(CATEGORIES), figsize=(16, 4.5))
+    fig, axes = plt.subplots(1, len(CATEGORIES), figsize=(5.3 * len(CATEGORIES), 4.5))
     for ax, category in zip(axes, CATEGORIES):
         scores, labels, config_threshold = sweep_data[category]
         thresholds = np.linspace(scores.min(), scores.max(), 200)
@@ -104,7 +104,7 @@ def plot_confusion_matrices() -> None:
     with open(BENCHMARK_CSV, "r", encoding="utf-8") as f:
         rows = {r["config"]: r for r in csv.DictReader(f)}
 
-    fig, axes = plt.subplots(len(CATEGORIES), len(TRACKS), figsize=(8, 11))
+    fig, axes = plt.subplots(len(CATEGORIES), len(TRACKS), figsize=(8, 3.7 * len(CATEGORIES)))
     for i, category in enumerate(CATEGORIES):
         for j, track in enumerate(TRACKS):
             r = rows[f"{category}_{track}"]

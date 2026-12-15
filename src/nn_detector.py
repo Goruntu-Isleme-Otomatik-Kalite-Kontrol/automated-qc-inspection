@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import cv2
 import numpy as np
@@ -99,17 +100,65 @@ def build_memory_bank(
     return bank
 
 
-def save_memory_bank(cache_path: str | Path, memory_bank: np.ndarray) -> None:
-    """Save the healthy patch memory bank to disk in .npz format."""
+def save_memory_bank(
+    cache_path: str | Path, memory_bank: np.ndarray, metadata: dict | None = None
+) -> None:
+    """Save the healthy patch memory bank to disk in .npz format.
+
+    metadata (optional) is stored as JSON next to the bank so a cache built with different
+    preprocessing settings can be recognised and rejected instead of silently reused.
+    """
     path = Path(cache_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, memory_bank=memory_bank)
+    if metadata is None:
+        np.savez_compressed(path, memory_bank=memory_bank)
+    else:
+        np.savez_compressed(
+            path, memory_bank=memory_bank, metadata_json=np.array(json.dumps(metadata, sort_keys=True))
+        )
 
 
 def load_memory_bank(cache_path: str | Path) -> np.ndarray:
     """Load a previously saved patch memory bank from .npz."""
     with np.load(cache_path) as data:
         return data["memory_bank"].astype(np.float32)
+
+
+def load_memory_bank_metadata(cache_path: str | Path) -> dict | None:
+    """Return the metadata stored with a memory bank, or None for banks saved without it."""
+    with np.load(cache_path) as data:
+        if "metadata_json" not in data.files:
+            return None
+        return json.loads(str(data["metadata_json"]))
+
+
+def postprocess_heatmap(
+    heatmap: np.ndarray,
+    anomaly_threshold: float,
+    min_defect_area_px: int = 120,
+    morph_kernel_size: int = 5,
+) -> tuple[list[tuple[int, int, int, int]], np.ndarray]:
+    """OpenCV decision rule: threshold, morphological opening, contours, area filter.
+
+    Returns (boxes, cleaned_mask). Shared by detect_nn_defects and threshold calibration
+    so both apply exactly the same rule.
+    """
+    binary_mask = (heatmap > anomaly_threshold).astype(np.uint8) * 255
+    kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
+    )
+    cleaned_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
+
+    contours, _ = cv2.findContours(
+        cleaned_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    boxes = []
+    for cnt in contours:
+        if cv2.contourArea(cnt) >= min_defect_area_px:
+            x, y, w, h = cv2.boundingRect(cnt)
+            boxes.append((int(x), int(y), int(w), int(h)))
+    return boxes, cleaned_mask
 
 
 def detect_nn_defects(
@@ -136,21 +185,9 @@ def detect_nn_defects(
     heatmap = cv2.GaussianBlur(heatmap, (5, 5), 0)
 
     # 3. OpenCV thresholding, morphological cleanup, and contour extraction
-    binary_mask = (heatmap > anomaly_threshold).astype(np.uint8) * 255
-    kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (morph_kernel_size, morph_kernel_size)
+    boxes, cleaned_mask = postprocess_heatmap(
+        heatmap, anomaly_threshold, min_defect_area_px, morph_kernel_size
     )
-    cleaned_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
-
-    contours, _ = cv2.findContours(
-        cleaned_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
-    )
-
-    boxes = []
-    for cnt in contours:
-        if cv2.contourArea(cnt) >= min_defect_area_px:
-            x, y, w, h = cv2.boundingRect(cnt)
-            boxes.append((int(x), int(y), int(w), int(h)))
 
     label = "FAIL" if len(boxes) > 0 else "PASS"
     return {

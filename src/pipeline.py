@@ -5,16 +5,76 @@ import cv2
 import numpy as np
 import yaml
 from src.acquisition import load_images
-from src.preprocessing import preprocess_image
+from src.preprocessing import preprocess_image, preprocess_with_transform
 from src.inspection import detect_defects
 from src.postprocessing import annotate_and_save
+from src.geometry import boxes_to_original, warp_to_original
 from src.nn_detector import (
     ResNetPatchFeatureExtractor,
     build_memory_bank,
     save_memory_bank,
     load_memory_bank,
+    load_memory_bank_metadata,
     detect_nn_defects,
 )
+
+NN_BANK_FORMAT = "qc-nn-bank/v2.1"
+
+
+def uses_geometric_alignment(prep_cfg: dict) -> bool:
+    """True when the v2.1 rotation alignment (and optional strip crop) is enabled in the config."""
+    return bool(prep_cfg.get("align_rotation", False))
+
+
+def nn_preprocess_kwargs(prep_cfg: dict) -> dict:
+    """Hybrid-track preprocessing settings read from one place.
+
+    Used for memory-bank building, threshold calibration, evaluation and the Streamlit HMI,
+    so every stage preprocesses images in exactly the same way.
+    """
+    return {
+        "kernel_size": prep_cfg.get("blur_kernel_size", 9),
+        "bg_threshold": prep_cfg.get("bg_threshold", 210),
+        "color_space": "rgb",
+        "bg_mode": prep_cfg.get("bg_mode", "auto"),
+        "use_clahe": prep_cfg.get("use_clahe", False),
+        "target_size": tuple(prep_cfg.get("target_size", [224, 224])),
+        "align_rotation": bool(prep_cfg.get("align_rotation", False)),
+        "strip_half_height_ratio": prep_cfg.get("strip_half_height_ratio"),
+    }
+
+
+def prepare_nn_input(image: np.ndarray, prep_cfg: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Preprocess one image for the hybrid track; returns (rgb_image, original->processed affine)."""
+    return preprocess_with_transform(image, **nn_preprocess_kwargs(prep_cfg))
+
+
+def nn_bank_signature(prep_cfg: dict, model_cfg: dict) -> dict:
+    """Everything a memory bank depends on; stored in the cache and compared before reuse."""
+    prep = nn_preprocess_kwargs(prep_cfg)
+    prep["target_size"] = list(prep["target_size"])
+    return {
+        "format": NN_BANK_FORMAT,
+        "backbone": "resnet18:layer2+layer3",
+        "preprocessing": prep,
+        "max_patches": int(model_cfg.get("max_patches", 15000)),
+        "bank_seed": int(model_cfg.get("bank_seed", 42)),
+    }
+
+
+def nn_bank_cache_is_valid(cache_path: str | Path, prep_cfg: dict, model_cfg: dict) -> bool:
+    """Can this cache file be used with these settings?
+
+    v2 configs (no rotation alignment) keep the original behaviour: an existing file is used.
+    v2.1 configs only accept a cache whose stored signature matches the current settings,
+    so a bank built with other preprocessing is never used by mistake.
+    """
+    path = Path(cache_path)
+    if not path.exists():
+        return False
+    if not uses_geometric_alignment(prep_cfg):
+        return True
+    return load_memory_bank_metadata(path) == nn_bank_signature(prep_cfg, model_cfg)
 
 
 def get_statistical_reference(
@@ -67,10 +127,26 @@ def get_nn_reference(
     target_size: tuple[int, int] = (224, 224),
     max_patches: int = 15000,
     use_cache: bool = True,
+    align_rotation: bool = False,
+    strip_half_height_ratio: float | None = None,
+    bank_seed: int = 42,
+    metadata: dict | None = None,
 ) -> np.ndarray:
+    """Load the memory bank from cache, or build it from ref_dir (train/good) and cache it.
+
+    When metadata is given (v2.1), a cached bank is only reused if its stored metadata
+    matches; otherwise it is rebuilt from ref_dir.
+    """
     cache_file = Path(cache_path)
     if use_cache and cache_file.exists():
-        return load_memory_bank(cache_file)
+        if metadata is None or load_memory_bank_metadata(cache_file) == metadata:
+            return load_memory_bank(cache_file)
+        if not Path(ref_dir).exists():
+            raise FileNotFoundError(
+                f"Cache {cache_file} was built with different preprocessing settings and the "
+                f"reference images needed to rebuild it are missing: {ref_dir}"
+            )
+        print(f"[cache] {cache_file} does not match the current settings; rebuilding.", flush=True)
 
     train_rgb = []
     for _, img in load_images(ref_dir):
@@ -82,6 +158,8 @@ def get_nn_reference(
             bg_mode=bg_mode,
             use_clahe=use_clahe,
             target_size=target_size,
+            align_rotation=align_rotation,
+            strip_half_height_ratio=strip_half_height_ratio,
         )
         train_rgb.append(processed)
 
@@ -89,10 +167,35 @@ def get_nn_reference(
         raise FileNotFoundError(f"No reference images found in: {ref_dir}")
 
     memory_bank = build_memory_bank(
-        train_rgb, extractor=extractor, max_patches=max_patches
+        train_rgb, extractor=extractor, max_patches=max_patches, seed=bank_seed
     )
-    save_memory_bank(cache_file, memory_bank)
+    save_memory_bank(cache_file, memory_bank, metadata=metadata)
     return memory_bank
+
+
+def get_nn_reference_from_config(
+    cfg: dict, extractor: ResNetPatchFeatureExtractor, use_cache: bool = True
+) -> np.ndarray:
+    """Memory bank for a hybrid-track config (used by the pipeline and the Streamlit HMI)."""
+    prep_cfg = cfg["preprocessing"]
+    model_cfg = cfg.get("model", {})
+    prep = nn_preprocess_kwargs(prep_cfg)
+    return get_nn_reference(
+        cfg["paths"]["reference_dir"],
+        cfg["paths"]["reference_cache"],
+        extractor=extractor,
+        kernel_size=prep["kernel_size"],
+        bg_threshold=prep["bg_threshold"],
+        bg_mode=prep["bg_mode"],
+        use_clahe=prep["use_clahe"],
+        target_size=prep["target_size"],
+        max_patches=model_cfg.get("max_patches", 15000),
+        use_cache=use_cache,
+        align_rotation=prep["align_rotation"],
+        strip_half_height_ratio=prep["strip_half_height_ratio"],
+        bank_seed=model_cfg.get("bank_seed", 42),
+        metadata=nn_bank_signature(prep_cfg, model_cfg) if uses_geometric_alignment(prep_cfg) else None,
+    )
 
 
 def _scale_boxes(
@@ -133,20 +236,12 @@ def run_pipeline(
     bg_mode = prep_cfg.get("bg_mode", "auto")
     use_clahe = prep_cfg.get("use_clahe", False)
 
+    geometric = model_type == "nn_resnet" and uses_geometric_alignment(prep_cfg)
+
     if model_type == "nn_resnet":
         target_wh = tuple(prep_cfg.get("target_size", [224, 224]))
         extractor = ResNetPatchFeatureExtractor(device=model_cfg.get("device"))
-        memory_bank = get_nn_reference(
-            cfg["paths"]["reference_dir"],
-            cfg["paths"]["reference_cache"],
-            extractor=extractor,
-            kernel_size=prep_cfg["blur_kernel_size"],
-            bg_threshold=prep_cfg.get("bg_threshold", 210),
-            bg_mode=bg_mode,
-            use_clahe=use_clahe,
-            target_size=target_wh,
-            max_patches=model_cfg.get("max_patches", 15000),
-        )
+        memory_bank = get_nn_reference_from_config(cfg, extractor)
     else:
         color_space = prep_cfg.get("color_space", "gray")
         mean_img, std_img = get_statistical_reference(
@@ -169,16 +264,20 @@ def run_pipeline(
         orig_h, orig_w = image.shape[:2]
         t_start = time.perf_counter()
 
+        max_score = None
         if model_type == "nn_resnet":
-            processed = preprocess_image(
-                image,
-                kernel_size=prep_cfg["blur_kernel_size"],
-                bg_threshold=prep_cfg.get("bg_threshold", 210),
-                color_space="rgb",
-                bg_mode=bg_mode,
-                use_clahe=use_clahe,
-                target_size=target_wh,
-            )
+            if geometric:
+                processed, transform = prepare_nn_input(image, prep_cfg)
+            else:
+                processed = preprocess_image(
+                    image,
+                    kernel_size=prep_cfg["blur_kernel_size"],
+                    bg_threshold=prep_cfg.get("bg_threshold", 210),
+                    color_space="rgb",
+                    bg_mode=bg_mode,
+                    use_clahe=use_clahe,
+                    target_size=target_wh,
+                )
             nn_out = detect_nn_defects(
                 processed,
                 memory_bank=memory_bank,
@@ -188,13 +287,27 @@ def run_pipeline(
                 morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
             )
             is_defective = nn_out["label"] == "FAIL"
-            boxes = _scale_boxes(nn_out["boxes"], target_wh, (orig_w, orig_h))
-            full_mask = cv2.resize(
-                nn_out["binary_mask"], (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
-            )
-            heatmap = cv2.resize(
-                nn_out["heatmap"], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
-            )
+            max_score = nn_out["max_score"]
+            if geometric:
+                # v2.1: invert the stored affine transform (rotation, flip, strip crop, resize)
+                boxes = boxes_to_original(
+                    nn_out["binary_mask"], transform, (orig_w, orig_h),
+                    insp_cfg.get("min_defect_area_px", 120),
+                )
+                full_mask = warp_to_original(
+                    nn_out["binary_mask"], transform, (orig_w, orig_h), cv2.INTER_NEAREST
+                )
+                heatmap = warp_to_original(
+                    nn_out["heatmap"], transform, (orig_w, orig_h), cv2.INTER_LINEAR
+                )
+            else:
+                boxes = _scale_boxes(nn_out["boxes"], target_wh, (orig_w, orig_h))
+                full_mask = cv2.resize(
+                    nn_out["binary_mask"], (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
+                )
+                heatmap = cv2.resize(
+                    nn_out["heatmap"], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
+                )
         else:
             processed = preprocess_image(
                 image,
@@ -228,6 +341,7 @@ def run_pipeline(
                 "boxes": boxes,
                 "binary_mask": full_mask,
                 "heatmap": heatmap,
+                "max_score": max_score,
                 "latency_ms": latency_ms,
             }
 

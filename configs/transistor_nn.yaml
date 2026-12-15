@@ -1,0 +1,35 @@
+# Kalibrasyon: train/good %80 ile memory bank, ayrılan %20 sağlam görüntüde en fazla %5 yanlış alarm
+# veren en küçük anomaly_threshold. Test seti eşik seçiminde kullanılmadı.
+model:
+  type: "nn_resnet"
+  max_patches: 15000
+
+paths:
+  reference_dir: "data/raw/transistor/train/good"
+  reference_cache: "data/cache/transistor_nn_bank.npz"
+  input_dir: "data/raw/transistor/test/good"
+  output_dir: "results/transistor_nn"
+  report_csv: "results/transistor_nn/report.csv"
+  test_root_dir: "data/raw/transistor/test"
+  ground_truth_dir: "data/raw/transistor/ground_truth"
+
+preprocessing:
+  blur_kernel_size: 9
+  bg_mode: "auto"
+  use_clahe: false
+  target_size: [224, 224]
+
+inspection:
+  anomaly_threshold: 0.69
+  min_defect_area_px: 120
+  morph_kernel_size: 5
+
+# HMI geçersiz görüntü (INVALID) koruması: varsayılanlardan daha sıkı değil; ayrılan sağlam
+# görüntülerdeki en kötü değerin 1.2 katına kadar genişletildi.
+ood:
+  max_area_ratio: 0.45
+  max_mean_score: 0.54
+  max_p90_score: 0.78
+  max_peak_score: 0.98
+  min_fg_ratio: 0.10
+  max_fg_ratio: 0.80

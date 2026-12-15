@@ -1,0 +1,54 @@
+# v2.1 (screw only): rotation alignment + horizontal strip crop before ResNet-18.
+# ResNet-18 layer2+layer3 features, memory bank and the OpenCV decision rule are unchanged.
+#
+# Every value below was selected on defect-free training images only (python -m src.calibrate);
+# the test set was not used. Report: results/calibration/screw_nn_seed42.json
+#   - strip_half_height_ratio: p99 of the aligned silhouette's vertical half extent over
+#     train/good (169 px) x 1.3, rounded up to a multiple of 16 px = 224 px / 1024 px.
+#   - target_size: 448 px wide (2x the v2 224 px), height keeps the strip's aspect ratio
+#     (448 * 448/1024 = 196 -> 192, a multiple of 16).
+#   - anomaly_threshold / ood: train/good split 80/20 (split_seed 42), smallest threshold with
+#     at most 5% false alarms on the held-out good images; OOD limits never tighter than the
+#     v2 defaults and widened to 1.2x the worst held-out good image.
+model:
+  type: "nn_resnet"
+  max_patches: 15000
+  bank_seed: 42
+
+paths:
+  reference_dir: "data/raw/screw/train/good"
+  # Separate cache for v2.1; the v2 bank (screw_nn_bank.npz) is never read by this config.
+  reference_cache: "data/cache/screw_nn_rotstrip_bank.npz"
+  input_dir: "data/raw/screw/test/good"
+  output_dir: "results/screw_nn"
+  report_csv: "results/screw_nn/report.csv"
+  test_root_dir: "data/raw/screw/test"
+  ground_truth_dir: "data/raw/screw/ground_truth"
+
+preprocessing:
+  blur_kernel_size: 9
+  bg_mode: "auto"
+  use_clahe: false
+  align_rotation: true
+  strip_half_height_ratio: 0.21875
+  target_size: [448, 192]
+
+inspection:
+  anomaly_threshold: 0.65
+  min_defect_area_px: 120
+  morph_kernel_size: 5
+
+calibration:
+  split_seed: 42
+  val_fraction: 0.2
+  fp_budget: 0.05
+  threshold_grid: [0.30, 1.30, 0.01]
+
+# HMI invalid-image (INVALID) guard, calibrated on the held-out good images (see above).
+ood:
+  max_area_ratio: 0.45
+  max_mean_score: 0.52
+  max_p90_score: 0.78
+  max_peak_score: 0.98
+  min_fg_ratio: 0.1
+  max_fg_ratio: 0.8

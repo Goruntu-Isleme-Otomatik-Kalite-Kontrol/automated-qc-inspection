@@ -5,3 +5,9 @@ metal_nut_cv,defect area (px),57.58
 metal_nut_nn,peak anomaly score,99.66
 hazelnut_cv,defect area (px),73.79
 hazelnut_nn,peak anomaly score,99.96
+cable_cv,defect area (px),49.36
+cable_nn,peak anomaly score,97.79
+transistor_cv,defect area (px),71.25
+transistor_nn,peak anomaly score,97.58
+screw_cv,defect area (px),47.63
+screw_nn,peak anomaly score,91.47
