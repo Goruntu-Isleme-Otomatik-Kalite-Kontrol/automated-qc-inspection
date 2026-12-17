@@ -71,3 +71,22 @@ def boxes_to_original(
         y1 = int(np.clip(np.ceil(pts[:, 1].max()), y0 + 1, orig_h))
         boxes.append((x0, y0, x1 - x0, y1 - y0))
     return boxes
+
+
+def map_boxes_to_original(
+    boxes: list[tuple[int, int, int, int]],
+    transform: np.ndarray,
+    orig_size: tuple[int, int],
+) -> list[tuple[int, int, int, int]]:
+    """Map (x, y, w, h) boxes given in processed space to the original image (pixel edges mapped)."""
+    orig_w, orig_h = orig_size
+    out = []
+    for x, y, w, h in boxes:
+        corners = np.array([[x - 0.5, y - 0.5], [x + w - 0.5, y - 0.5], [x - 0.5, y + h - 0.5], [x + w - 0.5, y + h - 0.5]])
+        pts = map_points_to_original(corners, transform) + 0.5
+        x0 = int(np.clip(np.floor(pts[:, 0].min()), 0, orig_w - 1))
+        y0 = int(np.clip(np.floor(pts[:, 1].min()), 0, orig_h - 1))
+        x1 = int(np.clip(np.ceil(pts[:, 0].max()), x0 + 1, orig_w))
+        y1 = int(np.clip(np.ceil(pts[:, 1].max()), y0 + 1, orig_h))
+        out.append((x0, y0, x1 - x0, y1 - y0))
+    return out

@@ -1,0 +1,22 @@
+# Central category registry (QC-003). Order = display and benchmark order.
+# kind: object  -> the product is a single item in the frame (centroid centering allowed)
+#       texture -> the whole frame is a surface (no centering, no rotation alignment)
+# A category's configs are configs/<name>_cv.yaml and configs/<name>_nn.yaml; a category
+# whose config files do not exist yet is listed here but skipped by the benchmark and the HMI.
+categories:
+  - {name: bottle,     label: "Şişe",        kind: object}
+  - {name: metal_nut,  label: "Metal Somun", kind: object}
+  - {name: hazelnut,   label: "Fındık",      kind: object}
+  - {name: cable,      label: "Kablo",       kind: object}
+  - {name: transistor, label: "Transistör",  kind: object}
+  - {name: screw,      label: "Vida",        kind: object}
+  - {name: capsule,    label: "Kapsül",      kind: object}
+  - {name: pill,       label: "Tablet",      kind: object}
+  - {name: toothbrush, label: "Diş Fırçası", kind: object}
+  - {name: zipper,     label: "Fermuar",     kind: object}
+  - {name: carpet,     label: "Halı",        kind: texture}
+  - {name: grid,       label: "Izgara",      kind: texture}
+  - {name: leather,    label: "Deri",        kind: texture}
+  - {name: tile,       label: "Fayans",      kind: texture}
+  - {name: wood,       label: "Ahşap",       kind: texture}
+tracks: [cv, nn]

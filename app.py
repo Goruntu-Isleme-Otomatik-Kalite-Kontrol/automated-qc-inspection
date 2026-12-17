@@ -11,11 +11,13 @@ import yaml
 from src.inspection import detect_defects
 from src.geometry import boxes_to_original, warp_to_original
 from src.nn_detector import ResNetPatchFeatureExtractor, detect_nn_defects, load_memory_bank
+from src.ood import DEFAULT_OOD_CV, compute_nn_ood, cv_diff_map, cv_is_ood, cv_ood_stats_from_diff, ood_limits
+from src.cache_signature import cache_policy
 from src.pipeline import (
     get_nn_reference_from_config,
-    get_statistical_reference,
-    nn_bank_cache_is_valid,
+    get_statistical_reference_from_config,
     prepare_nn_input,
+    reference_cache_status,
     uses_geometric_alignment,
 )
 from src.preprocessing import preprocess_image
@@ -61,22 +63,6 @@ OBJECTS = {
     "Vida (screw)": "screw",
 }
 
-# Geçersiz görüntü (INVALID / OOD) koruması için varsayılan sınırlar. Bir kategori kendi
-# config dosyasındaki `ood:` bölümüyle bunları ezebilir; bölüm yoksa bu değerler kullanılır.
-DEFAULT_OOD_NN = {
-    "max_area_ratio": 0.45,
-    "max_mean_score": 0.52,
-    "max_p90_score": 0.78,
-    "max_peak_score": 0.98,
-    "min_fg_ratio": 0.10,
-    "max_fg_ratio": 0.80,
-}
-DEFAULT_OOD_CV = {
-    "max_area_ratio": 0.35,
-    "max_mean_diff": 28.0,
-    "max_aspect_diff": 0.25,
-}
-
 METHODS = {
     "Hibrit Yapay Zeka (OpenCV + ResNet-18)": "nn",
     "Klasik Görüntü İşleme (CIE LAB İstatistiksel)": "cv",
@@ -95,24 +81,18 @@ def load_yaml_config(config_path: str) -> dict:
         return yaml.safe_load(f)
 
 
-def get_ood_limits(cfg: dict, defaults: dict) -> dict:
-    """Varsayılan OOD sınırlarını config'teki `ood:` bölümüyle birleştirir."""
-    return {**defaults, **(cfg.get("ood") or {})}
-
-
 def ensure_reference_cache(cfg: dict) -> Path:
     """Referans önbelleğini döndürür; yoksa (veya v2.1 ayarlarıyla uyumsuzsa) train/good görüntülerinden oluşturur."""
     paths = cfg["paths"]
     cache_path = Path(paths["reference_cache"])
-    prep_cfg = cfg["preprocessing"]
     model_cfg = cfg.get("model", {})
     is_nn = model_cfg.get("type") == "nn_resnet"
 
-    if is_nn:
-        # v2 config'lerinde mevcut dosya kullanılır; v2.1'de yalnızca imzası eşleşen önbellek kabul edilir
-        if nn_bank_cache_is_valid(cache_path, prep_cfg, model_cfg):
-            return cache_path
-    elif cache_path.exists():
+    # Eski config'lerde mevcut dosya kullanılır (v2.1'de imza kontrolü); `cache_policy: strict`
+    # config'lerde yalnızca veri, ağırlık, ön işleme ve algoritma imzası eşleşen önbellek kabul edilir
+    needs_extractor = is_nn and cache_policy(cfg) == "strict"
+    usable, _ = reference_cache_status(cfg, get_feature_extractor() if needs_extractor else None)
+    if usable:
         return cache_path
 
     stale = cache_path.exists()
@@ -135,15 +115,7 @@ def ensure_reference_cache(cfg: dict) -> Path:
         if is_nn:
             get_nn_reference_from_config(cfg, get_feature_extractor(), use_cache=False)
         else:
-            get_statistical_reference(
-                str(ref_dir),
-                str(cache_path),
-                prep_cfg.get("blur_kernel_size", 9),
-                prep_cfg.get("bg_threshold", 210),
-                color_space=prep_cfg.get("color_space", "lab"),
-                bg_mode=prep_cfg.get("bg_mode", "auto"),
-                use_clahe=prep_cfg.get("use_clahe", False),
-            )
+            get_statistical_reference_from_config(cfg, use_cache=False)
     return cache_path
 
 
@@ -267,33 +239,6 @@ def compute_mask_metrics(pred_mask: np.ndarray, gt_mask: np.ndarray) -> tuple[fl
     iou = (intersection / union) * 100.0
     dice = (2.0 * intersection / denom_dice) * 100.0 if denom_dice > 0 else 0.0
     return float(iou), float(dice)
-
-
-def compute_nn_ood(
-    heatmap: np.ndarray, proc_img: np.ndarray, max_score: float, base_thresh: float, cfg: dict
-) -> tuple[bool, float]:
-    """Hibrit iz için geçersiz görüntü (OOD) kararı; işlenmiş görüntü uzayında hesaplanır."""
-    mean_score = float(np.mean(heatmap))
-    p90_score = float(np.percentile(heatmap, 90))
-    ood_area_ratio = float(np.mean(heatmap > (base_thresh * 0.85)))
-
-    gray_proc = cv2.cvtColor(proc_img, cv2.COLOR_RGB2GRAY)
-    _, fg_mask = cv2.threshold(gray_proc, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    corners = [fg_mask[0, 0], fg_mask[0, -1], fg_mask[-1, 0], fg_mask[-1, -1]]
-    if np.mean(corners) > 127:
-        fg_mask = cv2.bitwise_not(fg_mask)
-    fg_ratio = float(np.mean(fg_mask > 0))
-
-    ood = get_ood_limits(cfg, DEFAULT_OOD_NN)
-    is_ood = (
-        ood_area_ratio > ood["max_area_ratio"]
-        or mean_score > ood["max_mean_score"]
-        or p90_score > ood["max_p90_score"]
-        or max_score > ood["max_peak_score"]
-        or fg_ratio < ood["min_fg_ratio"]
-        or fg_ratio > ood["max_fg_ratio"]
-    )
-    return is_ood, ood_area_ratio
 
 
 def run_aligned_nn_inspection(
@@ -456,17 +401,11 @@ def run_single_image_inspection(
         target_size=(ref_w, ref_h),
     )
 
-    diff_map = np.mean(np.abs(proc_img.astype(np.float32) - mean_img.astype(np.float32)), axis=-1)
-    mean_diff = float(np.mean(diff_map))
-    ood_area_ratio = float(np.mean(diff_map > 35.0))
-    aspect_diff = abs((orig_w / orig_h) - (ref_w / ref_h))
+    diff_map = cv_diff_map(proc_img, mean_img)
+    ood_stats = cv_ood_stats_from_diff(diff_map, (orig_w, orig_h), (ref_w, ref_h))
+    ood_area_ratio = ood_stats["area_ratio"]
 
-    ood = get_ood_limits(cfg, DEFAULT_OOD_CV)
-    if (
-        ood_area_ratio > ood["max_area_ratio"]
-        or mean_diff > ood["max_mean_diff"]
-        or aspect_diff > ood["max_aspect_diff"]
-    ):
+    if cv_is_ood(ood_stats, ood_limits(cfg, DEFAULT_OOD_CV)):
         status = "INVALID"
         aligned_boxes = []
     else:

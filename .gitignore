@@ -13,3 +13,5 @@ outputs/*
 !outputs/reference_model.npz
 !outputs/reference_model_lab.npz
 data/cache/
+# Versioned benchmark runs (python -m src.evaluate --all ...): kept locally, not committed
+results/runs/

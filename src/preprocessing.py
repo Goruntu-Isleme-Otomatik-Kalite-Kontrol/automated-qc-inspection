@@ -73,6 +73,7 @@ def preprocess_with_transform(
     target_size: tuple[int, int] | None = None,
     align_rotation: bool = False,
     strip_half_height_ratio: float | None = None,
+    centering: str = "centroid",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Preprocess an image and return it together with its geometric transform.
 
@@ -86,8 +87,18 @@ def preprocess_with_transform(
     v2.1 (hybrid track only): align_rotation rotates the silhouette's major axis onto the
     x axis and puts its heavier end on the left; strip_half_height_ratio then keeps a
     horizontal band of +/- ratio * image height around the centre before resizing.
+
+    centering="centroid" (default) moves the object silhouette's centroid to the image
+    centre. centering="none" skips segmentation and shifting (texture categories, where the
+    whole frame is the surface and a centroid has no meaning): the transform is then the
+    resize alone.
     """
     space = color_space.lower()
+    centering = centering.lower()
+    if centering not in ("centroid", "none"):
+        raise ValueError(f"centering must be 'centroid' or 'none', got {centering!r}")
+    if centering == "none" and align_rotation:
+        raise ValueError("align_rotation requires centering='centroid'")
     if strip_half_height_ratio is not None and not align_rotation:
         raise ValueError("strip_half_height_ratio requires align_rotation=True")
     if align_rotation and space != "rgb":
@@ -95,6 +106,9 @@ def preprocess_with_transform(
 
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred_gray = cv2.GaussianBlur(gray, (kernel_size, kernel_size), 0)
+
+    if centering == "none":
+        return _preprocess_uncentered(image, blurred_gray, kernel_size, space, use_clahe, target_size)
 
     # 1. Segment object silhouette (auto-handles bright bottle & dark metal_nut/hazelnut)
     silhouette = _segment_silhouette(
@@ -146,6 +160,31 @@ def preprocess_with_transform(
         result = cv2.resize(result, target_size, interpolation=cv2.INTER_AREA)
         transform = _resize_affine((w, h), target_size) @ transform
 
+    return result, transform[:2]
+
+
+def _preprocess_uncentered(
+    image: np.ndarray,
+    blurred_gray: np.ndarray,
+    kernel_size: int,
+    space: str,
+    use_clahe: bool,
+    target_size: tuple[int, int] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Same colour handling as the v2 path, without silhouette segmentation or shifting."""
+    h, w = image.shape[:2]
+    if space == "rgb":
+        working_bgr = _apply_clahe_bgr(image) if use_clahe else image
+        result = cv2.cvtColor(working_bgr, cv2.COLOR_BGR2RGB)
+    elif space == "lab":
+        working_bgr = _apply_clahe_bgr(image) if use_clahe else image
+        result = cv2.cvtColor(cv2.GaussianBlur(working_bgr, (kernel_size, kernel_size), 0), cv2.COLOR_BGR2LAB)
+    else:
+        result = blurred_gray
+    transform = np.eye(3)
+    if target_size is not None:
+        result = cv2.resize(result, tuple(target_size), interpolation=cv2.INTER_AREA)
+        transform = _resize_affine((w, h), tuple(target_size)) @ transform
     return result, transform[:2]
 
 
@@ -213,6 +252,7 @@ def preprocess_image(
     target_size: tuple[int, int] | None = None,
     align_rotation: bool = False,
     strip_half_height_ratio: float | None = None,
+    centering: str = "centroid",
 ) -> np.ndarray:
     """Preprocessed image only; see preprocess_with_transform for the geometric transform."""
     result, _ = preprocess_with_transform(
@@ -225,5 +265,6 @@ def preprocess_image(
         target_size=target_size,
         align_rotation=align_rotation,
         strip_half_height_ratio=strip_half_height_ratio,
+        centering=centering,
     )
     return result

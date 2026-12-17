@@ -25,6 +25,7 @@ from src.nn_detector import (
     detect_nn_defects,
     postprocess_heatmap,
 )
+from src.ood import DEFAULT_OOD_NN, foreground_ratio
 from src.pipeline import nn_preprocess_kwargs, prepare_nn_input, uses_geometric_alignment
 from src.preprocessing import _segment_silhouette, preprocess_with_transform
 
@@ -34,25 +35,8 @@ DEFAULT_CALIBRATION = {
     "fp_budget": 0.05,
     "threshold_grid": [0.30, 1.30, 0.01],  # start, stop (exclusive), step
 }
-# Out-of-distribution limits used by the HMI; never tighter than these v2 defaults
-DEFAULT_OOD_NN = {
-    "max_area_ratio": 0.45,
-    "max_mean_score": 0.52,
-    "max_p90_score": 0.78,
-    "max_peak_score": 0.98,
-    "min_fg_ratio": 0.10,
-    "max_fg_ratio": 0.80,
-}
+# Out-of-distribution limits: never tighter than the v2 defaults in src.ood
 OOD_MARGIN = 1.2
-
-
-def foreground_ratio(rgb: np.ndarray) -> float:
-    """Otsu foreground share of a processed image (same rule as the HMI's OOD check)."""
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    _, mask = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    if np.mean([mask[0, 0], mask[0, -1], mask[-1, 0], mask[-1, -1]]) > 127:
-        mask = cv2.bitwise_not(mask)
-    return float(np.mean(mask > 0))
 
 
 def split_train(n_images: int, split_seed: int, val_fraction: float) -> tuple[np.ndarray, np.ndarray]:

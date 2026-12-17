@@ -4,11 +4,23 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
-from src.acquisition import load_images
+from src.acquisition import load_images, load_images_timed
 from src.preprocessing import preprocess_image, preprocess_with_transform
-from src.inspection import detect_defects
+from src.inspection import defect_score, detect_defects
 from src.postprocessing import annotate_and_save
-from src.geometry import boxes_to_original, warp_to_original
+from src.geometry import boxes_to_original, map_boxes_to_original, warp_to_original
+from src.cache_signature import (
+    CV_REF_ALGORITHM_STACK,
+    cache_policy,
+    compare,
+    cv_signature,
+    data_fingerprint,
+    encode_signature,
+    nn_signature,
+    read_signature,
+    weights_fingerprint,
+)
+from src.ood import DEFAULT_OOD_CV, DEFAULT_OOD_NN, cv_is_ood, cv_ood_stats, nn_is_ood, nn_ood_stats, ood_limits
 from src.nn_detector import (
     ResNetPatchFeatureExtractor,
     build_memory_bank,
@@ -41,6 +53,25 @@ def nn_preprocess_kwargs(prep_cfg: dict) -> dict:
         "target_size": tuple(prep_cfg.get("target_size", [224, 224])),
         "align_rotation": bool(prep_cfg.get("align_rotation", False)),
         "strip_half_height_ratio": prep_cfg.get("strip_half_height_ratio"),
+        **_centering_kwarg(prep_cfg),
+    }
+
+
+def _centering_kwarg(prep_cfg: dict) -> dict:
+    """{'centering': ...} only when the config sets it, so existing configs and their cache
+    signatures are byte-for-byte unchanged."""
+    return {"centering": str(prep_cfg["centering"]).lower()} if "centering" in prep_cfg else {}
+
+
+def cv_preprocess_kwargs(prep_cfg: dict) -> dict:
+    """Classical-track preprocessing settings (full resolution, as the reference is built)."""
+    return {
+        "kernel_size": prep_cfg["blur_kernel_size"],
+        "bg_threshold": prep_cfg.get("bg_threshold", 210),
+        "color_space": prep_cfg.get("color_space", "gray"),
+        "bg_mode": prep_cfg.get("bg_mode", "auto"),
+        "use_clahe": prep_cfg.get("use_clahe", False),
+        **_centering_kwarg(prep_cfg),
     }
 
 
@@ -116,6 +147,90 @@ def get_statistical_reference(
     return mean_img, std_img
 
 
+def compute_statistical_reference_streaming(
+    ref_dir: str, prep_kwargs: dict
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Per-pixel mean and standard deviation with running float64 sums (constant memory).
+
+    Same statistics as get_statistical_reference's np.stack version (population std), without
+    holding every training image in memory; returns float32 arrays and the image count.
+    """
+    total = total_sq = None
+    n = 0
+    for name, img in load_images(ref_dir):
+        x = preprocess_image(img, **prep_kwargs).astype(np.float64)
+        if total is None:
+            total, total_sq = np.zeros_like(x), np.zeros_like(x)
+        elif x.shape != total.shape:
+            raise ValueError(f"{name}: shape {x.shape} differs from the first reference image {total.shape}")
+        total += x
+        total_sq += x * x
+        n += 1
+    if n == 0:
+        raise FileNotFoundError(f"No reference images found in: {ref_dir}")
+    mean = total / n
+    std = np.sqrt(np.maximum(total_sq / n - mean * mean, 0.0))
+    return mean.astype(np.float32), std.astype(np.float32), n
+
+
+def get_statistical_reference_from_config(
+    cfg: dict, use_cache: bool = True, info: dict | None = None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Classical-track reference for a config.
+
+    Legacy configs call get_statistical_reference exactly as before. Configs with
+    `cache_policy: strict` use the streaming computation and a signed cache.
+    """
+    info = info if info is not None else {}
+    prep_cfg = cfg["preprocessing"]
+    ref_dir, cache_path = cfg["paths"]["reference_dir"], Path(cfg["paths"]["reference_cache"])
+    info.update(track="cv", cache_path=str(cache_path), policy=cache_policy(cfg), build_s=None)
+
+    if cache_policy(cfg) != "strict":
+        existed = cache_path.exists() and use_cache
+        t0 = time.perf_counter()
+        mean_img, std_img = get_statistical_reference(
+            ref_dir,
+            str(cache_path),
+            prep_cfg["blur_kernel_size"],
+            prep_cfg["bg_threshold"],
+            color_space=prep_cfg.get("color_space", "gray"),
+            bg_mode=prep_cfg.get("bg_mode", "auto"),
+            use_clahe=prep_cfg.get("use_clahe", False),
+            use_cache=use_cache,
+        )
+        info.update(
+            cache_built=not existed,
+            build_s=None if existed else time.perf_counter() - t0,
+            cache_status="legacy: existing file used" if existed else "legacy: built",
+            algorithm=CV_REF_ALGORITHM_STACK,
+            data=data_fingerprint(ref_dir),
+        )
+        return mean_img, std_img
+
+    prep = cv_preprocess_kwargs(prep_cfg)
+    data = data_fingerprint(ref_dir)
+    expected = cv_signature(prep, data)
+    info.update(algorithm=expected["algorithm"], data=data)
+    if use_cache and cache_path.exists():
+        usable, reason = compare(read_signature(cache_path), expected)
+        if usable:
+            with np.load(cache_path) as ref:
+                info.update(cache_built=False, cache_status=reason)
+                return ref["mean_img"], ref["std_img"]
+        if data is None:
+            raise FileNotFoundError(f"{cache_path}: {reason}; reference images to rebuild it are missing: {ref_dir}")
+        print(f"[cache] {cache_path}: {reason}; rebuilding.", flush=True)
+    if data is None:
+        raise FileNotFoundError(f"Reference images not found: {ref_dir}")
+    t0 = time.perf_counter()
+    mean_img, std_img, _ = compute_statistical_reference_streaming(ref_dir, prep)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(cache_path, mean_img=mean_img, std_img=std_img, metadata_json=encode_signature(expected))
+    info.update(cache_built=True, build_s=time.perf_counter() - t0, cache_status="built (strict)")
+    return mean_img, std_img
+
+
 def get_nn_reference(
     ref_dir: str,
     cache_path: str,
@@ -131,6 +246,7 @@ def get_nn_reference(
     strip_half_height_ratio: float | None = None,
     bank_seed: int = 42,
     metadata: dict | None = None,
+    centering: str = "centroid",
 ) -> np.ndarray:
     """Load the memory bank from cache, or build it from ref_dir (train/good) and cache it.
 
@@ -160,6 +276,7 @@ def get_nn_reference(
             target_size=target_size,
             align_rotation=align_rotation,
             strip_half_height_ratio=strip_half_height_ratio,
+            centering=centering,
         )
         train_rgb.append(processed)
 
@@ -173,16 +290,55 @@ def get_nn_reference(
     return memory_bank
 
 
+def nn_strict_signature(cfg: dict, extractor: ResNetPatchFeatureExtractor) -> dict:
+    prep_cfg = cfg["preprocessing"]
+    prep = nn_preprocess_kwargs(prep_cfg)
+    prep.setdefault("centering", "centroid")
+    return nn_signature(
+        prep, cfg.get("model", {}), weights_fingerprint(extractor), data_fingerprint(cfg["paths"]["reference_dir"])
+    )
+
+
 def get_nn_reference_from_config(
-    cfg: dict, extractor: ResNetPatchFeatureExtractor, use_cache: bool = True
+    cfg: dict,
+    extractor: ResNetPatchFeatureExtractor,
+    use_cache: bool = True,
+    info: dict | None = None,
 ) -> np.ndarray:
     """Memory bank for a hybrid-track config (used by the pipeline and the Streamlit HMI)."""
+    info = info if info is not None else {}
     prep_cfg = cfg["preprocessing"]
     model_cfg = cfg.get("model", {})
     prep = nn_preprocess_kwargs(prep_cfg)
-    return get_nn_reference(
+    cache_path = Path(cfg["paths"]["reference_cache"])
+    strict = cache_policy(cfg) == "strict"
+    info.update(track="nn", cache_path=str(cache_path), policy=cache_policy(cfg), build_s=None,
+                device=str(extractor.device))
+
+    if strict:
+        metadata = nn_strict_signature(cfg, extractor)
+        info.update(data=metadata["data"], weights=metadata["weights"], algorithm=metadata["algorithm"])
+        if use_cache and cache_path.exists():
+            usable, reason = compare(read_signature(cache_path), metadata)
+            if usable:
+                info.update(cache_built=False, cache_status=reason)
+                return load_memory_bank(cache_path)
+            if metadata["data"] is None:
+                raise FileNotFoundError(
+                    f"{cache_path}: {reason}; reference images to rebuild it are missing: {cfg['paths']['reference_dir']}"
+                )
+            print(f"[cache] {cache_path}: {reason}; rebuilding.", flush=True)
+        if metadata["data"] is None:
+            raise FileNotFoundError(f"Reference images not found: {cfg['paths']['reference_dir']}")
+        use_cache = False
+    else:
+        metadata = nn_bank_signature(prep_cfg, model_cfg) if uses_geometric_alignment(prep_cfg) else None
+
+    will_build = not (use_cache and nn_bank_cache_is_valid(cache_path, prep_cfg, model_cfg)) or strict
+    t0 = time.perf_counter()
+    bank = get_nn_reference(
         cfg["paths"]["reference_dir"],
-        cfg["paths"]["reference_cache"],
+        str(cache_path),
         extractor=extractor,
         kernel_size=prep["kernel_size"],
         bg_threshold=prep["bg_threshold"],
@@ -194,8 +350,38 @@ def get_nn_reference_from_config(
         align_rotation=prep["align_rotation"],
         strip_half_height_ratio=prep["strip_half_height_ratio"],
         bank_seed=model_cfg.get("bank_seed", 42),
-        metadata=nn_bank_signature(prep_cfg, model_cfg) if uses_geometric_alignment(prep_cfg) else None,
+        metadata=metadata,
+        centering=prep.get("centering", "centroid"),
     )
+    info.update(
+        cache_built=will_build,
+        build_s=time.perf_counter() - t0 if will_build else None,
+        cache_status=("built (strict)" if strict else "legacy: built") if will_build else "legacy: existing file used",
+    )
+    if not strict:
+        info.setdefault("data", data_fingerprint(cfg["paths"]["reference_dir"]))
+        info.setdefault("weights", weights_fingerprint(extractor))
+    return bank
+
+
+def reference_cache_status(cfg: dict, extractor: ResNetPatchFeatureExtractor | None = None) -> tuple[bool, str]:
+    """Is the config's reference cache usable as it stands? (used by the HMI before loading)"""
+    cache_path = Path(cfg["paths"]["reference_cache"])
+    if not cache_path.exists():
+        return False, "missing"
+    is_nn = cfg.get("model", {}).get("type") == "nn_resnet"
+    if cache_policy(cfg) != "strict":
+        if is_nn:
+            ok = nn_bank_cache_is_valid(cache_path, cfg["preprocessing"], cfg.get("model", {}))
+            return ok, "legacy" if ok else "legacy: v2.1 signature mismatch"
+        return True, "legacy"
+    if is_nn:
+        if extractor is None:
+            raise ValueError("A strict hybrid-track cache needs the feature extractor to verify its weights")
+        expected = nn_strict_signature(cfg, extractor)
+    else:
+        expected = cv_signature(cv_preprocess_kwargs(cfg["preprocessing"]), data_fingerprint(cfg["paths"]["reference_dir"]))
+    return compare(read_signature(cache_path), expected)
 
 
 def _scale_boxes(
@@ -219,14 +405,38 @@ def _scale_boxes(
     ]
 
 
+COORD_VERSIONS = ("v2", "v3")
+
+
 def run_pipeline(
     config_path: str = "configs/default.yaml",
     input_dir_override: str | None = None,
     save_outputs: bool = True,
     return_details: bool = False,
+    device: str | None = None,
+    coords: str = "v2",
+    cache_dir: str | None = None,
+    run_info: dict | None = None,
 ) -> dict:
+    """Run one config over a folder of images.
+
+    coords: "v2" keeps the original coordinate handling, which the published benchmark
+            numbers were computed with; "v3" maps every mask, box and heatmap back to the
+            original image with the exact preprocessing transform (QC-003, K4). Results of
+            the two versions must not be mixed.
+    device: overrides model.device for the hybrid track ("cpu", "cuda").
+    cache_dir: read/write the reference cache in this folder instead of the config's path.
+    run_info: optional dict, filled with reference-cache provenance and build time.
+    Details per image (return_details=True) add, without changing `status`: `hmi_status`
+    (PASS/FAIL, or INVALID when the HMI's out-of-distribution rule rejects the image),
+    `ood`, a threshold-free `score`, and read / OOD / end-to-end times.
+    """
+    if coords not in COORD_VERSIONS:
+        raise ValueError(f"coords must be one of {COORD_VERSIONS}, got {coords!r}")
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    if cache_dir is not None:
+        cfg["paths"]["reference_cache"] = str(Path(cache_dir) / Path(cfg["paths"]["reference_cache"]).name)
 
     model_cfg = cfg.get("model", {})
     model_type = model_cfg.get("type", "statistical_cv").lower()
@@ -237,22 +447,22 @@ def run_pipeline(
     use_clahe = prep_cfg.get("use_clahe", False)
 
     geometric = model_type == "nn_resnet" and uses_geometric_alignment(prep_cfg)
+    exact = coords == "v3"
+    info = run_info if run_info is not None else {}
+    info["coords"] = coords
 
     if model_type == "nn_resnet":
         target_wh = tuple(prep_cfg.get("target_size", [224, 224]))
-        extractor = ResNetPatchFeatureExtractor(device=model_cfg.get("device"))
-        memory_bank = get_nn_reference_from_config(cfg, extractor)
+        extractor = ResNetPatchFeatureExtractor(device=device or model_cfg.get("device"))
+        memory_bank = get_nn_reference_from_config(cfg, extractor, info=info)
+        nn_limits = ood_limits(cfg, DEFAULT_OOD_NN)
+        base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))  # the HMI's OOD reference
     else:
         color_space = prep_cfg.get("color_space", "gray")
-        mean_img, std_img = get_statistical_reference(
-            cfg["paths"]["reference_dir"],
-            cfg["paths"]["reference_cache"],
-            prep_cfg["blur_kernel_size"],
-            prep_cfg["bg_threshold"],
-            color_space=color_space,
-            bg_mode=bg_mode,
-            use_clahe=use_clahe,
-        )
+        mean_img, std_img = get_statistical_reference_from_config(cfg, info=info)
+        ref_h, ref_w = mean_img.shape[:2]
+        cv_limits = ood_limits(cfg, DEFAULT_OOD_CV)
+        info["device"] = "cpu"
 
     target_dir = input_dir_override or cfg["paths"]["input_dir"]
     out_dir = Path(cfg["paths"]["output_dir"])
@@ -260,24 +470,14 @@ def run_pipeline(
     detailed_results = {}
     report_rows = []
 
-    for filename, image in load_images(target_dir):
+    for filename, image, read_ms in load_images_timed(target_dir):
         orig_h, orig_w = image.shape[:2]
         t_start = time.perf_counter()
 
         max_score = None
         if model_type == "nn_resnet":
-            if geometric:
-                processed, transform = prepare_nn_input(image, prep_cfg)
-            else:
-                processed = preprocess_image(
-                    image,
-                    kernel_size=prep_cfg["blur_kernel_size"],
-                    bg_threshold=prep_cfg.get("bg_threshold", 210),
-                    color_space="rgb",
-                    bg_mode=bg_mode,
-                    use_clahe=use_clahe,
-                    target_size=target_wh,
-                )
+            # Same output as the v2 preprocess_image call; also returns the transform
+            processed, transform = prepare_nn_input(image, prep_cfg)
             nn_out = detect_nn_defects(
                 processed,
                 memory_bank=memory_bank,
@@ -288,8 +488,8 @@ def run_pipeline(
             )
             is_defective = nn_out["label"] == "FAIL"
             max_score = nn_out["max_score"]
-            if geometric:
-                # v2.1: invert the stored affine transform (rotation, flip, strip crop, resize)
+            if geometric or exact:
+                # Invert the stored affine transform (shift/rotation/flip/strip crop + resize)
                 boxes = boxes_to_original(
                     nn_out["binary_mask"], transform, (orig_w, orig_h),
                     insp_cfg.get("min_defect_area_px", 120),
@@ -309,13 +509,14 @@ def run_pipeline(
                     nn_out["heatmap"], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
                 )
         else:
-            processed = preprocess_image(
+            processed, transform = preprocess_with_transform(
                 image,
                 kernel_size=prep_cfg["blur_kernel_size"],
                 bg_threshold=prep_cfg["bg_threshold"],
                 color_space=color_space,
                 bg_mode=bg_mode,
                 use_clahe=use_clahe,
+                **_centering_kwarg(prep_cfg),
             )
             is_defective, boxes = detect_defects(
                 processed,
@@ -325,6 +526,8 @@ def run_pipeline(
                 insp_cfg["min_abs_diff"],
                 insp_cfg["min_defect_area_px"],
             )
+            if exact:
+                boxes = map_boxes_to_original(boxes, transform, (orig_w, orig_h))
             # Reconstruct binary mask from boxes for unified pixel-level IoU evaluation
             full_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
             for x, y, w, h in boxes:
@@ -336,13 +539,34 @@ def run_pipeline(
         results[filename] = status
 
         if return_details:
+            # HMI out-of-distribution rule (src.ood), evaluated in processed space as in app.py
+            t_ood = time.perf_counter()
+            if model_type == "nn_resnet":
+                ood_stats = nn_ood_stats(nn_out["heatmap"], processed, max_score, base_thresh)
+                invalid = nn_is_ood(ood_stats, nn_limits)
+                score = max_score
+            else:
+                proc_ref = processed
+                if processed.shape[:2] != (ref_h, ref_w):
+                    proc_ref = cv2.resize(processed, (ref_w, ref_h), interpolation=cv2.INTER_AREA)
+                ood_stats = cv_ood_stats(proc_ref, mean_img, (orig_w, orig_h), (ref_w, ref_h))
+                invalid = cv_is_ood(ood_stats, cv_limits)
+                score = defect_score(processed, mean_img, std_img, insp_cfg["min_abs_diff"])
+            ood_ms = (time.perf_counter() - t_ood) * 1000.0
             detailed_results[filename] = {
                 "status": status,
+                "hmi_status": "INVALID" if invalid else status,
                 "boxes": boxes,
                 "binary_mask": full_mask,
                 "heatmap": heatmap,
                 "max_score": max_score,
+                "score": score,
+                "ood": ood_stats,
                 "latency_ms": latency_ms,
+                "read_ms": read_ms,
+                "ood_ms": ood_ms,
+                "e2e_ms": read_ms + latency_ms + ood_ms,
+                "coords": coords,
             }
 
         total_box_area = sum(w * h for (_, _, w, h) in boxes)

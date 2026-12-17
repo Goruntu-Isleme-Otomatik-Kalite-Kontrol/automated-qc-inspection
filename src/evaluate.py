@@ -159,7 +159,7 @@ def evaluate_full_dataset(config_path: str = "configs/default.yaml") -> dict:
     }
 
 
-DEFAULT_BENCHMARK_CONFIGS = [
+_LEGACY_BENCHMARK_CONFIGS = [
     "configs/bottle_cv.yaml",
     "configs/bottle_nn.yaml",
     "configs/metal_nut_cv.yaml",
@@ -175,10 +175,31 @@ DEFAULT_BENCHMARK_CONFIGS = [
 ]
 
 
+def default_benchmark_configs() -> list[str]:
+    """Every existing config of the categories in configs/categories.yaml, in registry order."""
+    from src.registry import benchmark_configs
+
+    try:
+        return benchmark_configs()
+    except FileNotFoundError:
+        return list(_LEGACY_BENCHMARK_CONFIGS)
+
+
+DEFAULT_BENCHMARK_CONFIGS = default_benchmark_configs()
+
+
 def run_benchmark_suite(
     config_paths: list[str] | None = None,
     summary_csv: str = "results/benchmark_summary.csv",
+    overwrite: bool = False,
 ) -> list[dict]:
+    """Legacy-format benchmark table. Refuses to replace an existing summary file unless
+    overwrite=True; versioned runs with all metrics: python -m src.evaluate --all."""
+    if Path(summary_csv).exists() and not overwrite:
+        raise FileExistsError(
+            f"{summary_csv} already exists; earlier results are never overwritten. "
+            "Pass another summary_csv, or use `python -m src.evaluate --all --out-dir <new folder>`."
+        )
     configs = config_paths or DEFAULT_BENCHMARK_CONFIGS
     summary_rows = []
 
@@ -233,19 +254,44 @@ def run_benchmark_suite(
     return summary_rows
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Evaluate QC Inspection Pipeline")
-    parser.add_argument(
-        "--config", default="configs/default.yaml", help="Path to single YAML config"
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Evaluate QC Inspection Pipeline",
+        epilog="Benchmark runs write into a new folder (default results/runs/<time>_<host>_<device>_<coords>) "
+        "and never overwrite earlier results.",
     )
-    parser.add_argument(
-        "--all",
-        action="store_true",
-        help="Run all benchmark configs and save results/benchmark_summary.csv",
-    )
+    parser.add_argument("--config", default="configs/default.yaml", help="Path to single YAML config")
+    parser.add_argument("--all", action="store_true", help="Benchmark every existing config in configs/categories.yaml")
+    parser.add_argument("--categories", nargs="+", help="Benchmark only these categories (registry names)")
+    parser.add_argument("--tracks", nargs="+", choices=["cv", "nn"], help="Restrict to these tracks")
+    parser.add_argument("--device", choices=["cpu", "cuda"], help="Device for the hybrid track (default: config / auto)")
+    parser.add_argument("--coords", choices=["v2", "v3"], default="v2",
+                        help="v2 = original coordinates (published numbers); v3 = exact inverse transform (QC-003, K4)")
+    parser.add_argument("--out-dir", help="New, empty folder for this run")
+    parser.add_argument("--cache-dir", help="Read/write reference caches here (fresh builds, measured build time)")
+    parser.add_argument("--no-isolate", action="store_true", help="Run configs in this process (no per-config RAM/VRAM)")
+    parser.add_argument("--json", help=argparse.SUPPRESS)  # internal: evaluate --config and write its result here
     args = parser.parse_args()
 
-    if args.all:
-        run_benchmark_suite()
-    else:
-        evaluate_full_dataset(config_path=args.config)
+    from src import benchmark
+
+    if args.json:
+        result = benchmark.evaluate_config(args.config, device=args.device, coords=args.coords, cache_dir=args.cache_dir)
+        benchmark.write_json(Path(args.json), result)
+        return
+    if args.all or args.categories or args.tracks or args.out_dir or args.device or args.cache_dir or args.coords != "v2":
+        if args.all or args.categories or args.tracks:
+            from src.registry import benchmark_configs
+
+            configs = benchmark_configs(args.categories, args.tracks)
+        else:
+            configs = [args.config]
+        out_dir = args.out_dir or str(benchmark.default_run_dir(args.coords, args.device))
+        benchmark.run_suite(configs, out_dir, device=args.device, coords=args.coords,
+                            cache_dir=args.cache_dir, isolate=not args.no_isolate)
+        return
+    evaluate_full_dataset(config_path=args.config)
+
+
+if __name__ == "__main__":
+    main()
