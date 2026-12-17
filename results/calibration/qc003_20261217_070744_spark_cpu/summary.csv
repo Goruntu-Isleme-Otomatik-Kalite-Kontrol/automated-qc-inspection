@@ -1,0 +1,10 @@
+config,track,kind,threshold_found,anomaly_threshold,min_abs_diff,std_multiplier,n_heldout,fp_budget_images
+capsule_nn,nn,object,True,0.57,,,44,2
+pill_nn,nn,object,True,0.68,,,53,2
+toothbrush_nn,nn,object,True,0.57,,,12,0
+zipper_nn,nn,object,True,0.57,,,48,2
+carpet_nn,nn,texture,True,0.53,,,56,2
+grid_nn,nn,texture,True,0.56,,,53,2
+leather_nn,nn,texture,True,0.54,,,49,2
+tile_nn,nn,texture,True,0.7,,,46,2
+wood_nn,nn,texture,True,0.64,,,49,2

@@ -1,0 +1,50 @@
+{
+  "timestamp_utc": "2026-12-17T07:16:37+00:00",
+  "hostname": "05a2b1c379d1",
+  "platform": "Linux-7.0.0-1019-nvidia-aarch64-with-glibc2.39",
+  "python": "3.12.11",
+  "argv": [
+    "/home/jovyan/work/goruntu_isleme_v2/src/calibrate.py",
+    "--categories",
+    "capsule",
+    "carpet",
+    "grid",
+    "leather",
+    "pill",
+    "tile",
+    "toothbrush",
+    "wood",
+    "zipper",
+    "--tracks",
+    "nn",
+    "--device",
+    "cpu",
+    "--out-dir",
+    "results/calibration/qc003_20261217_070744_spark_cpu"
+  ],
+  "git_commit": "1a15ac0417df41104b3b8b3357c0b3c6d9ad8134",
+  "git_branch": "feat/screw-rotation-strip",
+  "git_dirty": false,
+  "numpy": "2.5.2",
+  "opencv": "5.0.0",
+  "torch": "2.14.1+cu130",
+  "torchvision": "0.29.1+cu130",
+  "cuda_build": "13.0",
+  "cudnn": 92400,
+  "cuda_available": true,
+  "cuda_devices": [
+    "NVIDIA GB10"
+  ],
+  "configs": [
+    "configs/capsule_nn.yaml",
+    "configs/pill_nn.yaml",
+    "configs/toothbrush_nn.yaml",
+    "configs/zipper_nn.yaml",
+    "configs/carpet_nn.yaml",
+    "configs/grid_nn.yaml",
+    "configs/leather_nn.yaml",
+    "configs/tile_nn.yaml",
+    "configs/wood_nn.yaml"
+  ],
+  "device_requested": "cpu"
+}
