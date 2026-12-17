@@ -147,18 +147,13 @@ def get_statistical_reference(
     return mean_img, std_img
 
 
-def compute_statistical_reference_streaming(
-    ref_dir: str, prep_kwargs: dict
-) -> tuple[np.ndarray, np.ndarray, int]:
-    """Per-pixel mean and standard deviation with running float64 sums (constant memory).
-
-    Same statistics as get_statistical_reference's np.stack version (population std), without
-    holding every training image in memory; returns float32 arrays and the image count.
-    """
+def accumulate_mean_std(arrays) -> tuple[np.ndarray, np.ndarray, int]:
+    """Per-pixel mean and population standard deviation of equally shaped arrays, with running
+    float64 sums (constant memory); returns float32 arrays and the count."""
     total = total_sq = None
     n = 0
-    for name, img in load_images(ref_dir):
-        x = preprocess_image(img, **prep_kwargs).astype(np.float64)
+    for name, arr in arrays:
+        x = np.asarray(arr).astype(np.float64)
         if total is None:
             total, total_sq = np.zeros_like(x), np.zeros_like(x)
         elif x.shape != total.shape:
@@ -167,10 +162,26 @@ def compute_statistical_reference_streaming(
         total_sq += x * x
         n += 1
     if n == 0:
-        raise FileNotFoundError(f"No reference images found in: {ref_dir}")
+        raise FileNotFoundError("No reference images")
     mean = total / n
     std = np.sqrt(np.maximum(total_sq / n - mean * mean, 0.0))
     return mean.astype(np.float32), std.astype(np.float32), n
+
+
+def compute_statistical_reference_streaming(
+    ref_dir: str, prep_kwargs: dict
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Per-pixel mean and standard deviation with running float64 sums (constant memory).
+
+    Same statistics as get_statistical_reference's np.stack version (population std), without
+    holding every training image in memory; returns float32 arrays and the image count.
+    """
+    try:
+        return accumulate_mean_std(
+            (name, preprocess_image(img, **prep_kwargs)) for name, img in load_images(ref_dir)
+        )
+    except FileNotFoundError:
+        raise FileNotFoundError(f"No reference images found in: {ref_dir}") from None
 
 
 def get_statistical_reference_from_config(
@@ -408,6 +419,19 @@ def _scale_boxes(
 COORD_VERSIONS = ("v2", "v3")
 
 
+def check_calibrated(cfg: dict, config_path: str) -> None:
+    """Refuse a config whose thresholds are still waiting for calibration (QC-003 stage 2)."""
+    insp = cfg.get("inspection", {})
+    is_nn = cfg.get("model", {}).get("type", "statistical_cv").lower() == "nn_resnet"
+    keys = ["anomaly_threshold"] if is_nn else ["std_multiplier", "min_abs_diff"]
+    missing = [k for k in keys if insp.get(k) is None]
+    if cfg.get("status") == "pending_calibration" or missing:
+        raise ValueError(
+            f"{config_path} is pending calibration (missing: {missing or 'status'}); "
+            f"run `python -m src.calibrate --config {config_path}` and fill in the reported values"
+        )
+
+
 def run_pipeline(
     config_path: str = "configs/default.yaml",
     input_dir_override: str | None = None,
@@ -435,6 +459,7 @@ def run_pipeline(
         raise ValueError(f"coords must be one of {COORD_VERSIONS}, got {coords!r}")
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    check_calibrated(cfg, config_path)
     if cache_dir is not None:
         cfg["paths"]["reference_cache"] = str(Path(cache_dir) / Path(cfg["paths"]["reference_cache"]).name)
 

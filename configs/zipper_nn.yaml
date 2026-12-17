@@ -1,0 +1,40 @@
+# QC-003 (object) - zipper fills the frame vertically; a silhouette would split teeth and fabric arbitrarily, so no centring.
+# status: pending_calibration -> thresholds and OOD limits are filled in from
+# `python -m src.calibrate` (train/good only, test set never used); until then the
+# benchmark and the pipeline refuse this config.
+status: pending_calibration
+cache_policy: strict
+
+model:
+  type: "nn_resnet"
+  max_patches: 15000
+  bank_seed: 42
+
+paths:
+  reference_dir: "data/raw/zipper/train/good"
+  reference_cache: "data/cache/zipper_nn_bank.npz"
+  input_dir: "data/raw/zipper/test/good"
+  output_dir: "results/zipper_nn"
+  report_csv: "results/zipper_nn/report.csv"
+  test_root_dir: "data/raw/zipper/test"
+  ground_truth_dir: "data/raw/zipper/ground_truth"
+
+preprocessing:
+  blur_kernel_size: 9
+  bg_mode: "auto"
+  use_clahe: false
+  centering: "none"
+  target_size: [224, 224]
+
+inspection:
+  anomaly_threshold: null
+  min_defect_area_px: 120
+  morph_kernel_size: 5
+
+calibration:
+  split_seed: 42
+  val_fraction: 0.2
+  fp_budget: 0.05
+  threshold_grid: [0.30, 1.30, 0.01]
+
+ood: null

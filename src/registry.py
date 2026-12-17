@@ -53,15 +53,24 @@ def get_category(name: str, path: str | Path = REGISTRY_PATH) -> Category:
     raise KeyError(f"Unknown category {name!r}; see {path}")
 
 
+def config_status(config_path: str | Path) -> str:
+    """'pending_calibration' for a config whose thresholds are not calibrated yet, else 'ready'."""
+    with open(config_path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f) or {}
+    return "pending_calibration" if cfg.get("status") == "pending_calibration" else "ready"
+
+
 def benchmark_configs(
     names: list[str] | None = None,
     track_filter: list[str] | None = None,
     path: str | Path = REGISTRY_PATH,
     config_dir: str | Path = "configs",
     require_existing: bool = True,
+    include_pending: bool = False,
 ) -> list[str]:
     """Config paths in registry order (category, then track). Missing files are skipped unless
-    require_existing is False; an explicitly requested category without configs raises."""
+    require_existing is False; an explicitly requested category without configs raises.
+    Configs pending calibration are left out unless include_pending is True (calibration)."""
     wanted = list(names) if names else [c.name for c in categories(path)]
     use_tracks = list(track_filter) if track_filter else list(tracks(path))
     known = {c.name for c in categories(path)}
@@ -77,5 +86,11 @@ def benchmark_configs(
         if names and require_existing and len(existing) < len(found):
             missing = [str(p) for p in found if not p.exists()]
             raise FileNotFoundError(f"Requested category {c.name!r} has no config: {missing}")
-        out.extend(str(p) for p in (existing if require_existing else found))
+        chosen = existing if require_existing else found
+        if not include_pending:
+            pending = [p for p in chosen if p.exists() and config_status(p) == "pending_calibration"]
+            if names and pending:
+                raise ValueError(f"Requested configs are pending calibration: {[str(p) for p in pending]}")
+            chosen = [p for p in chosen if p not in pending]
+        out.extend(str(p) for p in chosen)
     return out
