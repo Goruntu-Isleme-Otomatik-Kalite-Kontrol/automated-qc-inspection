@@ -20,7 +20,16 @@ from src.cache_signature import (
     read_signature,
     weights_fingerprint,
 )
-from src.ood import DEFAULT_OOD_CV, DEFAULT_OOD_NN, cv_is_ood, cv_ood_stats, nn_is_ood, nn_ood_stats, ood_limits
+from src.ood import (
+    DEFAULT_OOD_CV,
+    DEFAULT_OOD_NN,
+    cv_diff_map,
+    cv_is_ood,
+    cv_ood_stats_from_diff,
+    nn_is_ood,
+    nn_ood_stats,
+    ood_limits,
+)
 from src.nn_detector import (
     ResNetPatchFeatureExtractor,
     build_memory_bank,
@@ -432,6 +441,161 @@ def check_calibrated(cfg: dict, config_path: str) -> None:
         )
 
 
+class Inspector:
+    """One config's reference, loaded once, and the per-image inspection used by both the
+    benchmark (run_pipeline) and the Streamlit HMI, so the two cannot drift apart.
+
+    inspect() returns the raw decision (`status`, from the config threshold or an override),
+    boxes / mask / heatmap in original-image coordinates (coords "v2" or "v3"), and, with
+    with_ood=True, the HMI's out-of-distribution verdict (`hmi_status`).
+    """
+
+    def __init__(self, cfg: dict, extractor: ResNetPatchFeatureExtractor | None = None,
+                 device: str | None = None, info: dict | None = None, use_cache: bool = True) -> None:
+        self.cfg = cfg
+        self.info = info if info is not None else {}
+        model_cfg = cfg.get("model", {})
+        self.model_type = model_cfg.get("type", "statistical_cv").lower()
+        self.prep_cfg = cfg["preprocessing"]
+        self.insp_cfg = cfg["inspection"]
+        self.is_nn = self.model_type == "nn_resnet"
+        self.geometric = self.is_nn and uses_geometric_alignment(self.prep_cfg)
+        t0 = time.perf_counter()
+        if self.is_nn:
+            self.target_wh = tuple(self.prep_cfg.get("target_size", [224, 224]))
+            self.extractor = extractor or ResNetPatchFeatureExtractor(device=device or model_cfg.get("device"))
+            self.memory_bank = get_nn_reference_from_config(cfg, self.extractor, use_cache=use_cache, info=self.info)
+            self.limits = ood_limits(cfg, DEFAULT_OOD_NN)
+            self.base_thresh = float(self.insp_cfg.get("anomaly_threshold", 0.50))  # the HMI's OOD reference
+        else:
+            self.extractor = None
+            self.color_space = self.prep_cfg.get("color_space", "gray")
+            self.mean_img, self.std_img = get_statistical_reference_from_config(cfg, use_cache=use_cache, info=self.info)
+            self.ref_h, self.ref_w = self.mean_img.shape[:2]
+            self.limits = ood_limits(cfg, DEFAULT_OOD_CV)
+            self.info["device"] = "cpu"
+        self.reference_ms = (time.perf_counter() - t0) * 1000.0
+
+    def _cv_diff(self, processed: np.ndarray) -> np.ndarray:
+        """Per-pixel mean LAB deviation from the reference mean, at the reference resolution."""
+        proc_ref = processed
+        if processed.shape[:2] != (self.ref_h, self.ref_w):
+            proc_ref = cv2.resize(processed, (self.ref_w, self.ref_h), interpolation=cv2.INTER_AREA)
+        return cv_diff_map(proc_ref, self.mean_img)
+
+    def inspect(self, image: np.ndarray, coords: str = "v3", threshold: float | None = None,
+                with_ood: bool = True, with_maps: bool = False, with_score: bool = True) -> dict:
+        """threshold overrides anomaly_threshold (hybrid) or std_multiplier (classical) for the
+        decision only; the OOD rule always uses the config value. with_maps adds the classical
+        track's deviation map in original coordinates (the HMI heatmap). with_score=False skips
+        the classical track's threshold-free score (benchmark AUROC), which the HMI does not show."""
+        if coords not in COORD_VERSIONS:
+            raise ValueError(f"coords must be one of {COORD_VERSIONS}, got {coords!r}")
+        exact = coords == "v3"
+        insp_cfg, prep_cfg = self.insp_cfg, self.prep_cfg
+        orig_h, orig_w = image.shape[:2]
+        t_start = time.perf_counter()
+        max_score = None
+        if self.is_nn:
+            # Same output as the v2 preprocess_image call; also returns the transform
+            processed, transform = prepare_nn_input(image, prep_cfg)
+            nn_out = detect_nn_defects(
+                processed,
+                memory_bank=self.memory_bank,
+                extractor=self.extractor,
+                anomaly_threshold=insp_cfg.get("anomaly_threshold", 0.45) if threshold is None else threshold,
+                min_defect_area_px=insp_cfg.get("min_defect_area_px", 120),
+                morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
+            )
+            is_defective = nn_out["label"] == "FAIL"
+            max_score = nn_out["max_score"]
+            if self.geometric or exact:
+                # Invert the stored affine transform (shift/rotation/flip/strip crop + resize)
+                boxes = boxes_to_original(
+                    nn_out["binary_mask"], transform, (orig_w, orig_h),
+                    insp_cfg.get("min_defect_area_px", 120),
+                )
+                full_mask = warp_to_original(
+                    nn_out["binary_mask"], transform, (orig_w, orig_h), cv2.INTER_NEAREST
+                )
+                heatmap = warp_to_original(
+                    nn_out["heatmap"], transform, (orig_w, orig_h), cv2.INTER_LINEAR
+                )
+            else:
+                boxes = _scale_boxes(nn_out["boxes"], self.target_wh, (orig_w, orig_h))
+                full_mask = cv2.resize(
+                    nn_out["binary_mask"], (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
+                )
+                heatmap = cv2.resize(
+                    nn_out["heatmap"], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
+                )
+        else:
+            processed, transform = preprocess_with_transform(
+                image,
+                kernel_size=prep_cfg["blur_kernel_size"],
+                bg_threshold=prep_cfg["bg_threshold"],
+                color_space=self.color_space,
+                bg_mode=prep_cfg.get("bg_mode", "auto"),
+                use_clahe=prep_cfg.get("use_clahe", False),
+                **_centering_kwarg(prep_cfg),
+            )
+            is_defective, boxes = detect_defects(
+                processed,
+                self.mean_img,
+                self.std_img,
+                insp_cfg["std_multiplier"] if threshold is None else threshold,
+                insp_cfg["min_abs_diff"],
+                insp_cfg["min_defect_area_px"],
+            )
+            if exact:
+                boxes = map_boxes_to_original(boxes, transform, (orig_w, orig_h))
+            # Reconstruct binary mask from boxes for unified pixel-level IoU evaluation
+            full_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
+            for x, y, w, h in boxes:
+                full_mask[y : y + h, x : x + w] = 255
+            heatmap = None
+        latency_ms = (time.perf_counter() - t_start) * 1000.0
+        status = "FAIL" if is_defective else "PASS"
+        out = {
+            "status": status,
+            "boxes": boxes,
+            "binary_mask": full_mask,
+            "heatmap": heatmap,
+            "max_score": max_score,
+            "latency_ms": latency_ms,
+            "coords": coords,
+        }
+        if with_ood:
+            # HMI out-of-distribution rule (src.ood), evaluated in processed space
+            t_ood = time.perf_counter()
+            if self.is_nn:
+                ood_stats = nn_ood_stats(nn_out["heatmap"], processed, max_score, self.base_thresh)
+                invalid = nn_is_ood(ood_stats, self.limits)
+            else:
+                diff = self._cv_diff(processed)
+                ood_stats = cv_ood_stats_from_diff(diff, (orig_w, orig_h), (self.ref_w, self.ref_h))
+                invalid = cv_is_ood(ood_stats, self.limits)
+            out.update(hmi_status="INVALID" if invalid else status, ood=ood_stats,
+                       ood_ms=(time.perf_counter() - t_ood) * 1000.0)
+            if self.is_nn:
+                out["score"] = max_score
+            elif with_score:
+                out["score"] = defect_score(processed, self.mean_img, self.std_img, insp_cfg["min_abs_diff"])
+            else:
+                out["score"] = None
+        if with_maps and not self.is_nn:
+            diff = diff if with_ood else self._cv_diff(processed)
+            out["max_diff"] = float(np.max(diff))
+            if diff.shape[:2] != processed.shape[:2]:
+                diff = cv2.resize(diff, (processed.shape[1], processed.shape[0]), interpolation=cv2.INTER_LINEAR)
+            diff_norm = np.clip(diff / 60.0, 0.0, 1.0).astype(np.float32)
+            if exact:
+                out["heatmap"] = warp_to_original(diff_norm, transform, (orig_w, orig_h), cv2.INTER_LINEAR)
+            else:
+                out["heatmap"] = cv2.resize(diff_norm, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+        return out
+
+
 def run_pipeline(
     config_path: str = "configs/default.yaml",
     input_dir_override: str | None = None,
@@ -463,31 +627,9 @@ def run_pipeline(
     if cache_dir is not None:
         cfg["paths"]["reference_cache"] = str(Path(cache_dir) / Path(cfg["paths"]["reference_cache"]).name)
 
-    model_cfg = cfg.get("model", {})
-    model_type = model_cfg.get("type", "statistical_cv").lower()
-    prep_cfg = cfg["preprocessing"]
-    insp_cfg = cfg["inspection"]
-
-    bg_mode = prep_cfg.get("bg_mode", "auto")
-    use_clahe = prep_cfg.get("use_clahe", False)
-
-    geometric = model_type == "nn_resnet" and uses_geometric_alignment(prep_cfg)
-    exact = coords == "v3"
     info = run_info if run_info is not None else {}
     info["coords"] = coords
-
-    if model_type == "nn_resnet":
-        target_wh = tuple(prep_cfg.get("target_size", [224, 224]))
-        extractor = ResNetPatchFeatureExtractor(device=device or model_cfg.get("device"))
-        memory_bank = get_nn_reference_from_config(cfg, extractor, info=info)
-        nn_limits = ood_limits(cfg, DEFAULT_OOD_NN)
-        base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))  # the HMI's OOD reference
-    else:
-        color_space = prep_cfg.get("color_space", "gray")
-        mean_img, std_img = get_statistical_reference_from_config(cfg, info=info)
-        ref_h, ref_w = mean_img.shape[:2]
-        cv_limits = ood_limits(cfg, DEFAULT_OOD_CV)
-        info["device"] = "cpu"
+    inspector = Inspector(cfg, device=device, info=info)
 
     target_dir = input_dir_override or cfg["paths"]["input_dir"]
     out_dir = Path(cfg["paths"]["output_dir"])
@@ -496,101 +638,25 @@ def run_pipeline(
     report_rows = []
 
     for filename, image, read_ms in load_images_timed(target_dir):
-        orig_h, orig_w = image.shape[:2]
-        t_start = time.perf_counter()
-
-        max_score = None
-        if model_type == "nn_resnet":
-            # Same output as the v2 preprocess_image call; also returns the transform
-            processed, transform = prepare_nn_input(image, prep_cfg)
-            nn_out = detect_nn_defects(
-                processed,
-                memory_bank=memory_bank,
-                extractor=extractor,
-                anomaly_threshold=insp_cfg.get("anomaly_threshold", 0.45),
-                min_defect_area_px=insp_cfg.get("min_defect_area_px", 120),
-                morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
-            )
-            is_defective = nn_out["label"] == "FAIL"
-            max_score = nn_out["max_score"]
-            if geometric or exact:
-                # Invert the stored affine transform (shift/rotation/flip/strip crop + resize)
-                boxes = boxes_to_original(
-                    nn_out["binary_mask"], transform, (orig_w, orig_h),
-                    insp_cfg.get("min_defect_area_px", 120),
-                )
-                full_mask = warp_to_original(
-                    nn_out["binary_mask"], transform, (orig_w, orig_h), cv2.INTER_NEAREST
-                )
-                heatmap = warp_to_original(
-                    nn_out["heatmap"], transform, (orig_w, orig_h), cv2.INTER_LINEAR
-                )
-            else:
-                boxes = _scale_boxes(nn_out["boxes"], target_wh, (orig_w, orig_h))
-                full_mask = cv2.resize(
-                    nn_out["binary_mask"], (orig_w, orig_h), interpolation=cv2.INTER_NEAREST
-                )
-                heatmap = cv2.resize(
-                    nn_out["heatmap"], (orig_w, orig_h), interpolation=cv2.INTER_LINEAR
-                )
-        else:
-            processed, transform = preprocess_with_transform(
-                image,
-                kernel_size=prep_cfg["blur_kernel_size"],
-                bg_threshold=prep_cfg["bg_threshold"],
-                color_space=color_space,
-                bg_mode=bg_mode,
-                use_clahe=use_clahe,
-                **_centering_kwarg(prep_cfg),
-            )
-            is_defective, boxes = detect_defects(
-                processed,
-                mean_img,
-                std_img,
-                insp_cfg["std_multiplier"],
-                insp_cfg["min_abs_diff"],
-                insp_cfg["min_defect_area_px"],
-            )
-            if exact:
-                boxes = map_boxes_to_original(boxes, transform, (orig_w, orig_h))
-            # Reconstruct binary mask from boxes for unified pixel-level IoU evaluation
-            full_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
-            for x, y, w, h in boxes:
-                full_mask[y : y + h, x : x + w] = 255
-            heatmap = None
-
-        latency_ms = (time.perf_counter() - t_start) * 1000.0
-        status = "FAIL" if is_defective else "PASS"
+        res = inspector.inspect(image, coords=coords, with_ood=return_details)
+        status, boxes, latency_ms = res["status"], res["boxes"], res["latency_ms"]
+        is_defective = status == "FAIL"
         results[filename] = status
 
         if return_details:
-            # HMI out-of-distribution rule (src.ood), evaluated in processed space as in app.py
-            t_ood = time.perf_counter()
-            if model_type == "nn_resnet":
-                ood_stats = nn_ood_stats(nn_out["heatmap"], processed, max_score, base_thresh)
-                invalid = nn_is_ood(ood_stats, nn_limits)
-                score = max_score
-            else:
-                proc_ref = processed
-                if processed.shape[:2] != (ref_h, ref_w):
-                    proc_ref = cv2.resize(processed, (ref_w, ref_h), interpolation=cv2.INTER_AREA)
-                ood_stats = cv_ood_stats(proc_ref, mean_img, (orig_w, orig_h), (ref_w, ref_h))
-                invalid = cv_is_ood(ood_stats, cv_limits)
-                score = defect_score(processed, mean_img, std_img, insp_cfg["min_abs_diff"])
-            ood_ms = (time.perf_counter() - t_ood) * 1000.0
             detailed_results[filename] = {
                 "status": status,
-                "hmi_status": "INVALID" if invalid else status,
+                "hmi_status": res["hmi_status"],
                 "boxes": boxes,
-                "binary_mask": full_mask,
-                "heatmap": heatmap,
-                "max_score": max_score,
-                "score": score,
-                "ood": ood_stats,
+                "binary_mask": res["binary_mask"],
+                "heatmap": res["heatmap"],
+                "max_score": res["max_score"],
+                "score": res["score"],
+                "ood": res["ood"],
                 "latency_ms": latency_ms,
                 "read_ms": read_ms,
-                "ood_ms": ood_ms,
-                "e2e_ms": read_ms + latency_ms + ood_ms,
+                "ood_ms": res["ood_ms"],
+                "e2e_ms": read_ms + latency_ms + res["ood_ms"],
                 "coords": coords,
             }
 

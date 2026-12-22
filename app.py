@@ -8,19 +8,16 @@ import pandas as pd
 import streamlit as st
 import yaml
 
-from src.inspection import detect_defects
-from src.geometry import boxes_to_original, warp_to_original
-from src.nn_detector import ResNetPatchFeatureExtractor, detect_nn_defects, load_memory_bank
-from src.ood import DEFAULT_OOD_CV, compute_nn_ood, cv_diff_map, cv_is_ood, cv_ood_stats_from_diff, ood_limits
 from src.cache_signature import cache_policy
 from src.pipeline import (
+    Inspector,
     get_nn_reference_from_config,
     get_statistical_reference_from_config,
-    prepare_nn_input,
     reference_cache_status,
-    uses_geometric_alignment,
 )
-from src.preprocessing import preprocess_image
+from src.registry import hmi_categories
+from src.hmi import CV_SLIDER, NN_SLIDER, inspect_for_hmi
+from src.nn_detector import ResNetPatchFeatureExtractor
 
 st.set_page_config(
     page_title="Otomatik Kalite Kontrol (v2.0.0)",
@@ -54,14 +51,8 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-OBJECTS = {
-    "Şişe (bottle)": "bottle",
-    "Metal Somun (metal_nut)": "metal_nut",
-    "Fındık (hazelnut)": "hazelnut",
-    "Kablo (cable)": "cable",
-    "Transistör (transistor)": "transistor",
-    "Vida (screw)": "screw",
-}
+# Kategoriler configs/categories.yaml'dan gelir; iki yöntemin config'i hazır olanlar listelenir
+OBJECTS = {c.display_label: c.name for c in hmi_categories()}
 
 METHODS = {
     "Hibrit Yapay Zeka (OpenCV + ResNet-18)": "nn",
@@ -119,75 +110,6 @@ def ensure_reference_cache(cfg: dict) -> Path:
     return cache_path
 
 
-def compute_centering_shift(bgr_img: np.ndarray, blur_ksize: int = 9) -> tuple[int, int]:
-    """Ön işlemede uygulanan merkezleme kaymasını (dx, dy) piksel cinsinden hesaplar."""
-    h, w = bgr_img.shape[:2]
-    gray = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2GRAY)
-    k = blur_ksize if blur_ksize % 2 == 1 else blur_ksize + 1
-    blurred = cv2.GaussianBlur(gray, (k, k), 0)
-    _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-    corners = [mask[0, 0], mask[0, -1], mask[-1, 0], mask[-1, -1]]
-    if np.mean(corners) > 127:
-        mask = cv2.bitwise_not(mask)
-
-    moments = cv2.moments(mask)
-    if moments["m00"] == 0:
-        return 0, 0
-
-    cx = int(moments["m10"] / moments["m00"])
-    cy = int(moments["m01"] / moments["m00"])
-    return (w // 2) - cx, (h // 2) - cy
-
-
-def overlay_heatmap(bgr_img: np.ndarray, heatmap: np.ndarray, alpha: float = 0.45) -> np.ndarray:
-    """Anomali ısı haritasını orijinal görüntü üzerine renkli olarak bindirir."""
-    h, w = bgr_img.shape[:2]
-    hm_resized = cv2.resize(heatmap, (w, h), interpolation=cv2.INTER_LINEAR)
-    hm_norm = np.clip(hm_resized / 1.2, 0.0, 1.0)
-    hm_uint8 = (hm_norm * 255).astype(np.uint8)
-    colored_hm = cv2.applyColorMap(hm_uint8, cv2.COLORMAP_JET)
-    return cv2.addWeighted(bgr_img, 1.0 - alpha, colored_hm, alpha, 0)
-
-
-def draw_inspection_boxes(
-    bgr_img: np.ndarray, boxes: list[tuple[int, int, int, int]], status: str
-) -> np.ndarray:
-    """Tespit edilen kusur kutularını ve görüntü boyutuna ölçekli durum etiketini çizer."""
-    annotated = bgr_img.copy()
-    h, w = annotated.shape[:2]
-
-    if status == "FAIL":
-        color = (0, 0, 255)
-    elif status == "INVALID":
-        color = (0, 165, 255)
-    else:
-        color = (0, 200, 0)
-
-    box_thick = max(2, int(round(w / 320.0)))
-    for x, y, bw, bh in boxes:
-        cv2.rectangle(annotated, (x, y), (x + bw, y + bh), color, box_thick)
-
-    label = f"STATUS: {status} ({len(boxes)})"
-    font_scale = max(0.45, min(1.05, w / 820.0))
-    text_thick = max(1, int(round(font_scale * 2.2)))
-    (tw, th), baseline = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_thick)
-
-    pad = max(6, int(round(w * 0.015)))
-    cv2.rectangle(annotated, (pad, pad), (pad + tw + 12, pad + th + baseline + 10), (20, 20, 20), -1)
-    cv2.putText(
-        annotated,
-        label,
-        (pad + 6, pad + th + 4),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        font_scale,
-        color,
-        text_thick,
-        cv2.LINE_AA,
-    )
-    return annotated
-
-
 def load_ground_truth_vis(
     bgr_img: np.ndarray, image_path: Path | None, category: str
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
@@ -241,218 +163,39 @@ def compute_mask_metrics(pred_mask: np.ndarray, gt_mask: np.ndarray) -> tuple[fl
     return float(iou), float(dice)
 
 
-def run_aligned_nn_inspection(
-    bgr_img: np.ndarray,
-    cfg: dict,
-    cache_path: Path,
-    threshold_override: float,
-    heatmap_alpha: float,
-    start_time: float,
-) -> dict:
-    """v2.1 hibrit yol: dönme hizalaması + şerit kırpma.
-
-    Isı haritası, ikili maske ve kutular ön işlemenin affine matrisi ters çevrilerek
-    orijinal görüntü koordinatlarına taşınır.
-    """
-    orig_h, orig_w = bgr_img.shape[:2]
-    orig_size = (orig_w, orig_h)
-    prep_cfg = cfg["preprocessing"]
-    insp_cfg = cfg["inspection"]
-    min_area = insp_cfg.get("min_defect_area_px", 120)
-
-    proc_img, transform = prepare_nn_input(bgr_img, prep_cfg)
-    res = detect_nn_defects(
-        proc_img,
-        memory_bank=load_memory_bank(str(cache_path)),
-        extractor=get_feature_extractor(),
-        anomaly_threshold=threshold_override,
-        min_defect_area_px=min_area,
-        morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
-    )
-    max_score = float(res["max_score"])
-    base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))
-    is_ood, ood_area_ratio = compute_nn_ood(res["heatmap"], proc_img, max_score, base_thresh, cfg)
-
-    if is_ood:
-        status = "INVALID"
-        boxes = []
-        pred_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
-    else:
-        boxes = boxes_to_original(res["binary_mask"], transform, orig_size, min_area)
-        status = "FAIL" if len(boxes) > 0 else "PASS"
-        pred_mask = warp_to_original(res["binary_mask"], transform, orig_size, cv2.INTER_NEAREST)
-
-    heatmap_orig = warp_to_original(res["heatmap"], transform, orig_size, cv2.INTER_LINEAR)
-    heatmap_vis = overlay_heatmap(bgr_img, heatmap_orig, alpha=heatmap_alpha)
-    result_vis = draw_inspection_boxes(bgr_img, boxes, status)
-    latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-    return {
-        "status": status,
-        "boxes": boxes,
-        "pred_mask": pred_mask,
-        "max_score": max_score,
-        "defect_ratio": ood_area_ratio,
-        "heatmap_vis": heatmap_vis,
-        "result_vis": result_vis,
-        "latency_ms": latency_ms,
-    }
+@st.cache_resource(show_spinner=False)
+def get_inspector(config_path: str, _cfg: dict, config_mtime: float, cache_mtime: float) -> Inspector:
+    """Config başına referansı bir kez yükler; config veya önbellek dosyası değişince yeniden yükler."""
+    is_nn = _cfg.get("model", {}).get("type") == "nn_resnet"
+    return Inspector(_cfg, extractor=get_feature_extractor() if is_nn else None)
 
 
 def run_single_image_inspection(
     bgr_img: np.ndarray,
     cfg: dict,
+    config_path: str,
     threshold_override: float,
     heatmap_alpha: float = 0.45,
 ) -> dict:
-    """Tek bir görüntü üzerinde seçilen yönteme göre denetim yapar."""
-    start_time = time.perf_counter()
-    orig_h, orig_w = bgr_img.shape[:2]
-    model_type = cfg.get("model", {}).get("type", "statistical_cv")
-    prep_cfg = cfg["preprocessing"]
-    insp_cfg = cfg["inspection"]
+    """Tek bir görüntüyü benchmark ile aynı yoldan (src.pipeline.Inspector) denetler.
+
+    Ön işleme config'teki ayarların tamamını (merkezleme, CLAHE, dönme hizalaması) kullanır;
+    ısı haritası, maske ve kutular tam dönüşümle (v3) orijinal görüntüye taşınır.
+    Süreler ayrı ölçülür: referans (önbellek kontrolü/yükleme), çıkarım, OOD kontrolü, görselleştirme.
+    """
+    t0 = time.perf_counter()
     cache_path = ensure_reference_cache(cfg)
-
-    if model_type == "nn_resnet" and uses_geometric_alignment(prep_cfg):
-        return run_aligned_nn_inspection(
-            bgr_img, cfg, cache_path, threshold_override, heatmap_alpha, start_time
-        )
-
-    blur_k = prep_cfg.get("blur_kernel_size", 9)
-    dx, dy = compute_centering_shift(bgr_img, blur_k)
-    inv_matrix = np.float32([[1, 0, -dx], [0, 1, -dy]])
-
-    if model_type == "nn_resnet":
-        target_size = tuple(prep_cfg.get("target_size", [224, 224]))
-        proc_img = preprocess_image(
-            bgr_img,
-            kernel_size=blur_k,
-            color_space="rgb",
-            bg_mode=prep_cfg.get("bg_mode", "auto"),
-            use_clahe=prep_cfg.get("use_clahe", False),
-            target_size=target_size,
-        )
-        memory_bank = load_memory_bank(str(cache_path))
-        extractor = get_feature_extractor()
-        res = detect_nn_defects(
-            proc_img,
-            memory_bank=memory_bank,
-            extractor=extractor,
-            anomaly_threshold=threshold_override,
-            min_defect_area_px=insp_cfg.get("min_defect_area_px", 120),
-            morph_kernel_size=insp_cfg.get("morph_kernel_size", 5),
-        )
-
-        scale_x = orig_w / target_size[0]
-        scale_y = orig_h / target_size[1]
-        scaled_boxes = [
-            (
-                max(0, int(x * scale_x) - dx),
-                max(0, int(y * scale_y) - dy),
-                int(w * scale_x),
-                int(h * scale_y),
-            )
-            for (x, y, w, h) in res["boxes"]
-        ]
-
-        base_thresh = float(insp_cfg.get("anomaly_threshold", 0.50))
-        heatmap = res["heatmap"]
-        max_score = float(res["max_score"])
-        is_ood, ood_area_ratio = compute_nn_ood(heatmap, proc_img, max_score, base_thresh, cfg)
-
-        if is_ood:
-            status = "INVALID"
-            scaled_boxes = []
-            aligned_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
-        else:
-            status = "FAIL" if len(scaled_boxes) > 0 else "PASS"
-            mask_orig = cv2.resize(res["binary_mask"], (orig_w, orig_h), interpolation=cv2.INTER_NEAREST)
-            aligned_mask = cv2.warpAffine(mask_orig, inv_matrix, (orig_w, orig_h))
-
-        heatmap_orig = cv2.resize(heatmap, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-        heatmap_aligned = cv2.warpAffine(heatmap_orig, inv_matrix, (orig_w, orig_h))
-        heatmap_vis = overlay_heatmap(bgr_img, heatmap_aligned, alpha=heatmap_alpha)
-        result_vis = draw_inspection_boxes(bgr_img, scaled_boxes, status)
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-        return {
-            "status": status,
-            "boxes": scaled_boxes,
-            "pred_mask": aligned_mask,
-            "max_score": max_score,
-            "defect_ratio": ood_area_ratio,
-            "heatmap_vis": heatmap_vis,
-            "result_vis": result_vis,
-            "latency_ms": latency_ms,
-        }
-
-    # Classical Statistical CV Track
-    with np.load(cache_path) as ref_data:
-        mean_img = ref_data["mean_img"]
-        std_img = ref_data["std_img"]
-
-    ref_h, ref_w = mean_img.shape[:2]
-    proc_img = preprocess_image(
-        bgr_img,
-        kernel_size=blur_k,
-        bg_threshold=prep_cfg.get("bg_threshold", 210),
-        color_space=prep_cfg.get("color_space", "lab"),
-        bg_mode=prep_cfg.get("bg_mode", "auto"),
-        target_size=(ref_w, ref_h),
+    inspector = get_inspector(
+        config_path, cfg, Path(config_path).stat().st_mtime, cache_path.stat().st_mtime
     )
+    reference_ms = (time.perf_counter() - t0) * 1000.0
 
-    diff_map = cv_diff_map(proc_img, mean_img)
-    ood_stats = cv_ood_stats_from_diff(diff_map, (orig_w, orig_h), (ref_w, ref_h))
-    ood_area_ratio = ood_stats["area_ratio"]
-
-    if cv_is_ood(ood_stats, ood_limits(cfg, DEFAULT_OOD_CV)):
-        status = "INVALID"
-        aligned_boxes = []
-    else:
-        is_defective, raw_boxes = detect_defects(
-            proc_img,
-            mean_img=mean_img,
-            std_img=std_img,
-            std_multiplier=threshold_override,
-            min_abs_diff=insp_cfg.get("min_abs_diff", 22),
-            min_defect_area_px=insp_cfg.get("min_defect_area_px", 160),
-        )
-        status = "FAIL" if is_defective else "PASS"
-
-        scale_x = orig_w / ref_w
-        scale_y = orig_h / ref_h
-        aligned_boxes = [
-            (
-                max(0, int(x * scale_x) - dx),
-                max(0, int(y * scale_y) - dy),
-                int(w * scale_x),
-                int(h * scale_y),
-            )
-            for (x, y, w, h) in raw_boxes
-        ]
-
-    aligned_mask = np.zeros((orig_h, orig_w), dtype=np.uint8)
-    for x, y, bw, bh in aligned_boxes:
-        aligned_mask[y : y + bh, x : x + bw] = 255
-
-    diff_norm = np.clip(diff_map / 60.0, 0.0, 1.0)
-    diff_orig = cv2.resize(diff_norm, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
-    diff_aligned = cv2.warpAffine(diff_orig, inv_matrix, (orig_w, orig_h))
-
-    heatmap_vis = overlay_heatmap(bgr_img, diff_aligned, alpha=heatmap_alpha)
-    result_vis = draw_inspection_boxes(bgr_img, aligned_boxes, status)
-    latency_ms = (time.perf_counter() - start_time) * 1000.0
-
-    return {
-        "status": status,
-        "boxes": aligned_boxes,
-        "pred_mask": aligned_mask,
-        "max_score": float(np.max(diff_map)),
-        "defect_ratio": ood_area_ratio,
-        "heatmap_vis": heatmap_vis,
-        "result_vis": result_vis,
-        "latency_ms": latency_ms,
-    }
+    output = inspect_for_hmi(bgr_img, inspector, threshold_override, heatmap_alpha)
+    output["timings_ms"]["reference"] = reference_ms
+    output["timings_ms"]["total"] += reference_ms
+    output["latency_ms"] = output["timings_ms"]["total"]
+    output["config"] = config_path
+    return output
 
 
 def render_inspection_block(
@@ -487,7 +230,13 @@ def render_inspection_block(
     cols_metric[0].metric("Karar (Status)", status)
     cols_metric[1].metric("Tespit Edilen Kusur", f"{len(output['boxes'])} adet")
     cols_metric[2].metric("En Yüksek Skor", f"{output['max_score']:.3f}")
-    cols_metric[3].metric("İşlem Süresi", f"{output['latency_ms']:.1f} ms")
+    cols_metric[3].metric("İşlem Süresi (toplam)", f"{output['latency_ms']:.1f} ms")
+    t = output.get("timings_ms")
+    if t:
+        st.caption(
+            f"Süre ayrıntısı: referans {t['reference']:.1f} ms · çıkarım {t['inference']:.1f} ms · "
+            f"OOD kontrolü {t['ood']:.1f} ms · görselleştirme {t['render']:.1f} ms"
+        )
 
     iou_val, dice_val = None, None
     if has_gt:
@@ -542,6 +291,10 @@ def render_inspection_block(
         "bounding_boxes_xywh": [list(b) for b in output["boxes"]],
         "max_anomaly_score": round(output["max_score"], 4),
         "latency_ms": round(output["latency_ms"], 2),
+        "timings_ms": {k: round(v, 2) for k, v in output.get("timings_ms", {}).items()},
+        "coords": output.get("coords"),
+        "threshold": output.get("threshold"),
+        "config": output.get("config"),
         "pixel_iou_pct": round(iou_val, 2) if (iou_val is not None and selected_cat != "good") else None,
         "pixel_dice_pct": round(dice_val, 2) if (dice_val is not None and selected_cat != "good") else None,
     }
@@ -582,21 +335,23 @@ with tab_inspect:
 
     compare_mode = st.sidebar.checkbox("⚖️ İki Yöntemi Yan Yana Karşılaştır", value=False)
 
-    cfg_nn = load_yaml_config(f"configs/{obj_key}_nn.yaml")
-    cfg_cv = load_yaml_config(f"configs/{obj_key}_cv.yaml")
+    cfg_nn_path = f"configs/{obj_key}_nn.yaml"
+    cfg_cv_path = f"configs/{obj_key}_cv.yaml"
+    cfg_nn = load_yaml_config(cfg_nn_path)
+    cfg_cv = load_yaml_config(cfg_cv_path)
 
     if compare_mode:
         nn_thresh = st.sidebar.slider(
             "Hibrit AI Eşiği (anomaly_threshold)",
-            min_value=0.30,
-            max_value=1.00,
+            min_value=NN_SLIDER[0],
+            max_value=NN_SLIDER[1],
             value=float(cfg_nn["inspection"].get("anomaly_threshold", 0.50)),
             step=0.01,
         )
         cv_thresh = st.sidebar.slider(
             "Klasik CV Eşiği (std_multiplier)",
-            min_value=1.5,
-            max_value=15.0,
+            min_value=CV_SLIDER[0],
+            max_value=CV_SLIDER[1],
             value=float(cfg_cv["inspection"].get("std_multiplier", 3.1)),
             step=0.1,
         )
@@ -606,16 +361,16 @@ with tab_inspect:
         if method_key == "nn":
             threshold_val = st.sidebar.slider(
                 "Anomali Eşik Değeri (anomaly_threshold)",
-                min_value=0.30,
-                max_value=1.00,
+                min_value=NN_SLIDER[0],
+                max_value=NN_SLIDER[1],
                 value=float(cfg_nn["inspection"].get("anomaly_threshold", 0.50)),
                 step=0.01,
             )
         else:
             threshold_val = st.sidebar.slider(
                 "Standart Sapma Çarpanı (std_multiplier)",
-                min_value=1.5,
-                max_value=15.0,
+                min_value=CV_SLIDER[0],
+                max_value=CV_SLIDER[1],
                 value=float(cfg_cv["inspection"].get("std_multiplier", 3.1)),
                 step=0.1,
             )
@@ -640,16 +395,20 @@ with tab_inspect:
 
     if source_mode == "MVTec Test Veri Setinden Seç":
         test_root = Path(cfg_nn["paths"]["test_root_dir"])
-        categories = sorted([d.name for d in test_root.iterdir() if d.is_dir()])
-        selected_cat_name = st.sidebar.selectbox("Test Alt Klasörü (Kusur Tipi)", categories)
-        cat_dir = test_root / selected_cat_name
-        image_files = sorted(list(cat_dir.glob("*.png")) + list(cat_dir.glob("*.jpg")))
-        selected_file_path = st.sidebar.selectbox(
-            "Test Fotoğrafı", image_files, format_func=lambda p: p.name
-        )
-        if selected_file_path:
-            bgr_image = cv2.imread(str(selected_file_path))
-            image_label = f"{obj_key} / {selected_cat_name} / {selected_file_path.name}"
+        categories = sorted([d.name for d in test_root.iterdir() if d.is_dir()]) if test_root.is_dir() else []
+        if not categories:
+            # Sekmenin geri kalanı (ve benchmark sekmesi) çalışmaya devam eder
+            st.sidebar.warning(f"Test görüntüleri bulunamadı: `{test_root}`. Fotoğraf yükleyerek devam edebilirsiniz.")
+        else:
+            selected_cat_name = st.sidebar.selectbox("Test Alt Klasörü (Kusur Tipi)", categories)
+            cat_dir = test_root / selected_cat_name
+            image_files = sorted(list(cat_dir.glob("*.png")) + list(cat_dir.glob("*.jpg")))
+            selected_file_path = st.sidebar.selectbox(
+                "Test Fotoğrafı", image_files, format_func=lambda p: p.name
+            )
+            if selected_file_path:
+                bgr_image = cv2.imread(str(selected_file_path))
+                image_label = f"{obj_key} / {selected_cat_name} / {selected_file_path.name}"
     else:
         uploaded_file = st.sidebar.file_uploader(
             "PNG veya JPG dosyası yükleyin", type=["png", "jpg", "jpeg"]
@@ -660,59 +419,74 @@ with tab_inspect:
             image_label = uploaded_file.name
 
     if bgr_image is not None:
-        st.subheader(f"İncelenen Örnek: `{image_label}`")
-        gt_mask, gt_vis = load_ground_truth_vis(bgr_image, selected_file_path, selected_cat_name or "")
+        try:
+            st.subheader(f"İncelenen Örnek: `{image_label}`")
+            gt_mask, gt_vis = load_ground_truth_vis(bgr_image, selected_file_path, selected_cat_name or "")
 
-        if compare_mode:
-            out_nn = run_single_image_inspection(bgr_image, cfg_nn, nn_thresh, heatmap_alpha)
-            render_inspection_block(
-                "🧠 Hibrit Yapay Zeka (OpenCV + ResNet-18 Patch Memory Bank)",
-                "nn_resnet",
-                bgr_image,
-                out_nn,
-                obj_key,
-                image_label,
-                gt_mask,
-                gt_vis,
-                selected_cat_name,
-            )
-            st.divider()
-            out_cv = run_single_image_inspection(bgr_image, cfg_cv, cv_thresh, heatmap_alpha)
-            render_inspection_block(
-                "📐 Klasik Görüntü İşleme (CIE LAB İstatistiksel Referans)",
-                "statistical_cv",
-                bgr_image,
-                out_cv,
-                obj_key,
-                image_label,
-                gt_mask,
-                gt_vis,
-                selected_cat_name,
-            )
-        else:
-            active_cfg = cfg_nn if method_key == "nn" else cfg_cv
-            active_tag = "nn_resnet" if method_key == "nn" else "statistical_cv"
-            active_title = (
-                "🧠 Hibrit Yapay Zeka (OpenCV + ResNet-18)"
-                if method_key == "nn"
-                else "📐 Klasik Görüntü İşleme (CIE LAB İstatistiksel)"
-            )
-            output = run_single_image_inspection(bgr_image, active_cfg, threshold_val, heatmap_alpha)
-            render_inspection_block(
-                active_title,
-                active_tag,
-                bgr_image,
-                output,
-                obj_key,
-                image_label,
-                gt_mask,
-                gt_vis,
-                selected_cat_name,
-            )
+            if compare_mode:
+                out_nn = run_single_image_inspection(bgr_image, cfg_nn, cfg_nn_path, nn_thresh, heatmap_alpha)
+                render_inspection_block(
+                    "🧠 Hibrit Yapay Zeka (OpenCV + ResNet-18 Patch Memory Bank)",
+                    "nn_resnet",
+                    bgr_image,
+                    out_nn,
+                    obj_key,
+                    image_label,
+                    gt_mask,
+                    gt_vis,
+                    selected_cat_name,
+                )
+                st.divider()
+                out_cv = run_single_image_inspection(bgr_image, cfg_cv, cfg_cv_path, cv_thresh, heatmap_alpha)
+                render_inspection_block(
+                    "📐 Klasik Görüntü İşleme (CIE LAB İstatistiksel Referans)",
+                    "statistical_cv",
+                    bgr_image,
+                    out_cv,
+                    obj_key,
+                    image_label,
+                    gt_mask,
+                    gt_vis,
+                    selected_cat_name,
+                )
+            else:
+                active_cfg = cfg_nn if method_key == "nn" else cfg_cv
+                active_tag = "nn_resnet" if method_key == "nn" else "statistical_cv"
+                active_title = (
+                    "🧠 Hibrit Yapay Zeka (OpenCV + ResNet-18)"
+                    if method_key == "nn"
+                    else "📐 Klasik Görüntü İşleme (CIE LAB İstatistiksel)"
+                )
+                active_path = cfg_nn_path if method_key == "nn" else cfg_cv_path
+                output = run_single_image_inspection(bgr_image, active_cfg, active_path, threshold_val, heatmap_alpha)
+                render_inspection_block(
+                    active_title,
+                    active_tag,
+                    bgr_image,
+                    output,
+                    obj_key,
+                    image_label,
+                    gt_mask,
+                    gt_vis,
+                    selected_cat_name,
+                )
+        except FileNotFoundError as exc:
+            # Örn. eğitim görüntüleri olmadan referans önbelleği oluşturulamıyor
+            st.error(f"Denetim çalıştırılamadı: {exc}")
 
 with tab_benchmark:
     st.subheader("Klasik CV vs. Hibrit ResNet-18 Karşılaştırma Sonuçları")
-    summary_path = Path("results/benchmark_summary.csv")
+    published = Path("results/benchmark_summary.csv")
+    sources = {"Yayımlanmış tablo (results/benchmark_summary.csv)": published}
+    for run_dir in sorted(Path("results/runs").glob("*/summary.csv"), reverse=True):
+        sources[f"Sürümlü çalıştırma: {run_dir.parent.name}"] = run_dir
+    source_label = st.selectbox("Sonuç kaynağı", list(sources.keys()))
+    summary_path = sources[source_label]
+    if summary_path != published:
+        st.caption(
+            "Sürümlü çalıştırma (`python -m src.evaluate --all`): koordinat sürümü, cihaz ve ortam bilgisi "
+            "klasördeki `environment.json` dosyasında. v2 ve v3 IoU/Dice değerleri birbiriyle karşılaştırılmamalı."
+        )
 
     if summary_path.exists():
         df = pd.read_csv(summary_path)

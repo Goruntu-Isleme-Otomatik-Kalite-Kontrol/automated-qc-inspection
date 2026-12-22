@@ -94,3 +94,13 @@ def benchmark_configs(
             chosen = [p for p in chosen if p not in pending]
         out.extend(str(p) for p in chosen)
     return out
+
+
+def hmi_categories(path: str | Path = REGISTRY_PATH, config_dir: str | Path = "configs") -> list[Category]:
+    """Categories the HMI offers: both tracks have a config and neither is pending calibration."""
+    out = []
+    for c in categories(path):
+        paths = [c.config_path(t, config_dir) for t in tracks(path)]
+        if all(p.exists() and config_status(p) == "ready" for p in paths):
+            out.append(c)
+    return out
