@@ -22,8 +22,8 @@ def test_existing_order_and_labels_are_kept():
     assert get_category("carpet").kind == "texture"
 
 
-def test_benchmark_list_is_unchanged_until_new_configs_exist():
-    assert DEFAULT_BENCHMARK_CONFIGS == _LEGACY_BENCHMARK_CONFIGS
+def test_legacy_configs_keep_their_place_in_the_benchmark_list():
+    assert DEFAULT_BENCHMARK_CONFIGS[: len(_LEGACY_BENCHMARK_CONFIGS)] == _LEGACY_BENCHMARK_CONFIGS
     assert benchmark_configs(["screw"]) == ["configs/screw_cv.yaml", "configs/screw_nn.yaml"]
     assert benchmark_configs(["screw"], ["nn"]) == ["configs/screw_nn.yaml"]
 

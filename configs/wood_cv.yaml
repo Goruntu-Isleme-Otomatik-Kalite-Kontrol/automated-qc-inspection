@@ -1,8 +1,8 @@
 # QC-003 (texture) - texture: the whole frame is the surface, so no centring and no rotation.
-# status: pending_calibration -> thresholds and OOD limits are filled in from
-# `python -m src.calibrate` (train/good only, test set never used); until then the
-# benchmark and the pipeline refuse this config.
-status: pending_calibration
+# Values calibrated on train/good only (python -m src.calibrate: split_seed 42, 80/20,
+# at most floor(5% x held-out) false alarms on the held-out good images; test set never used).
+# Report: results/calibration/qc003_20261217_070744_spark_cuda/wood_cv_split42.json
+# (DGX Spark; code at commit 1a15ac0).
 cache_policy: strict
 
 model:
@@ -26,8 +26,8 @@ preprocessing:
   centering: "none"
 
 inspection:
-  std_multiplier: null
-  min_abs_diff: null
+  std_multiplier: 2.8
+  min_abs_diff: 22
   min_defect_area_px: 160
 
 calibration:
@@ -37,4 +37,9 @@ calibration:
   min_abs_diff_grid: [22, 30, 40]
   std_multiplier_grid: [2.5, 2.8, 3.1, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0, 7.0, 8.0, 10.0, 12.0]
 
-ood: null
+# HMI invalid-image (INVALID) guard from the same held-out images: 1.2x the worst held-out
+# value, never tighter than the v2 defaults.
+ood:
+  max_area_ratio: 0.35
+  max_mean_diff: 28.0
+  max_aspect_diff: 0.25
